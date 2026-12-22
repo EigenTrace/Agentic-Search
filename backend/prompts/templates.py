@@ -38,8 +38,9 @@ Text (from {url}):
 ---
 
 Instructions:
-- Extract ALL entities of type "{entity_type}" mentioned in this text.
+- Extract ALL entities of type "{entity_type}" mentioned in this text, even if an entry does not say again that it is one. Leave out names that you know are something else, such as a paid product in a list of free ones.
 - For each entity, extract values for as many columns as the text supports. Leave columns empty ("") if no information is found — do NOT fabricate.
+- In a list, the facts below a name belong to that name. If the text starts with "[...]", it was cut there: the lines before its first name are about an entity that is not shown, so leave them out.
 - For each extracted value, copy the exact words (max 150 chars) from the text that state it. They must include the value itself.
 - Be precise: extract specific values (e.g., "$4.2M Series A in 2023") not vague summaries ("well-funded").
 - A website is an address (e.g., "example.com"), not the name of a site ("GitHub").

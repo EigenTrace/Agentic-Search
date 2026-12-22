@@ -6,6 +6,7 @@ import unicodedata
 from decimal import Decimal
 from difflib import SequenceMatcher
 from functools import lru_cache
+from typing import Iterable
 
 _CURRENCIES = {
     "$": "$", "us$": "$", "usd": "$", "dollar": "$", "dollars": "$",
@@ -29,6 +30,7 @@ _RATING_SCALE = re.compile(r"(?<=\d)\s*(?:/|out of)\s*(5|10|100)(?!\s*[/.\d])")
 _URL_START = re.compile(r"\bhttps?://(?:www\.)?|\bwww\.")
 _NOT = re.compile(r"n['’]t\b")
 _VERSION = re.compile(r"(?:\b|(?<=[a-z]{3}))v(?=\d)")  # "v2" and "GPLv2"
+_MAC = re.compile(r"\bmac ?os(?: ?x)?\b|\bos x\b")
 _ZEROS = re.compile(r"\.0+$")
 
 # After one of these, the same words mean the opposite: "free" and "no longer free".
@@ -62,7 +64,7 @@ def quote_found(quote: str, page: str) -> bool:
     said, (written, text) = _words(quote), _page_words(page)
     if not said:
         return False
-    if f" {' '.join(said)} " in text:
+    if _phrase(said) in text:
         return True
     blocks = SequenceMatcher(None, said, written, autojunk=False).get_matching_blocks()
     # Single common words match almost any page, so count only runs of two or more.
@@ -85,12 +87,80 @@ def states(quote: str, value: str) -> bool:
     return bool(needed) and numbers <= said and len(needed & said) >= 0.65 * len(needed)
 
 
+class Listing:
+    """Finds numbers that belong to another entry of a list.
+
+    In a list, the facts about a thing stand below its name. The AI can slip by one entry,
+    most of all in a text that starts in the middle of one:
+
+        Python 3,323 stars      belongs to an entry that is not shown
+        mycli
+        Python 12,013 stars     belongs to mycli
+    """
+
+    def __init__(self, text: str, names: Iterable[str]) -> None:
+        lines = text.splitlines()
+        self._lines = [_phrase(_split(line)) for line in lines]
+        self._is_short = [len(line) <= 60 for line in lines]  # a sentence is longer
+        self._names = {_phrase(_words(name)) for name in names}
+        self._starts = [self._name_at_start(line) for line in self._lines]
+
+    def _name_at_start(self, line: str) -> str:
+        unnumbered = re.sub(r"^ \d+(?= )", "", line)  # "3. mycli"
+        found = [n for n in self._names if line.startswith(n) or unnumbered.startswith(n)]
+        return max(found, key=len, default="")
+
+    def is_about_another(self, name: str, quote: str, value: str) -> bool:
+        """True if this fact stands above the name, and not in the lines that follow it."""
+        name = _phrase(_words(name))
+        first = next((i for i, line in enumerate(self._lines) if name in line), None)
+        at = self._lines_with_number(quote) or self._lines_with_number(value)
+        if first is None or not at or at[0] > first or len(self._names) < 2:
+            return False
+        end = first + 1
+        while end < len(self._lines) and self._starts[end] in ("", name):
+            end += 1
+        return all(self._is_short[i] and not first <= i < end for i in at)
+
+    def _lines_with_number(self, text: str) -> list[int]:
+        phrase = _phrase(_words(text))
+        if not any(c.isdigit() for c in phrase):
+            return []  # words can be a heading above several entries
+        return [i for i, line in enumerate(self._lines) if phrase in line]
+
+
+def _phrase(words: Iterable[str]) -> str:
+    return f" {' '.join(words)} "
+
+
+_LIST = re.compile(r",(?!\d)|[;|&]|\band\b", re.IGNORECASE)
+
+
+def covers(quote: str, value: str) -> bool:
+    """True if the quote says something about every part of a value.
+
+    "Runs on Windows" supports "Windows", but not all of "Windows, macOS and Linux".
+    """
+    said = set(_words(quote))
+    parts = [set(_words(part)) - _FILLER for part in _LIST.split(_full_places(value))]
+    return all(part & said for part in parts if part)
+
+
 _ADDRESS_COLUMN = re.compile(r"(?:^|[\W_])(?:web[\W_]?site|home[\W_]?page|url|link)s?(?:$|[\W_])")
 _ADDRESS = re.compile(r"[^\W_]\.[^\W\d_]{2,}")
+_AGE = re.compile(
+    r"(?:\w+ ){0,2}(?:an?|one|\d+)\+? (?:second|minute|hour|day|week|month|year)s? ago",
+    re.IGNORECASE,
+)
 
 
 def fits_column(column: str, value: str) -> bool:
-    """False if a website is only a name: "GitHub" does not lead anywhere."""
+    """False for a website that is only a name, and for an age instead of a date.
+
+    "GitHub" does not lead anywhere, and "2 days ago" is wrong a day later.
+    """
+    if _AGE.fullmatch(value):
+        return False
     return not _ADDRESS_COLUMN.search(column.lower()) or bool(_ADDRESS.search(value))
 
 
@@ -103,6 +173,10 @@ def agree(a: str, b: str) -> bool:
     short, long = sorted((_words(a), _words(b)), key=len)
     if not short:
         return False
+    if _LIST.search(a) and _LIST.search(b):
+        # The order of a list does not matter: "Windows, Linux" and "Linux and Windows"
+        short, long = sorted((set(short) - _FILLER, set(long) - _FILLER), key=len)
+        return bool(short) and short <= long and _NEGATIONS.isdisjoint(long - short)
     # Find the short value's words in the long one, in the same order.
     positions: list[int] = []
     for i, word in enumerate(long):
@@ -114,16 +188,19 @@ def agree(a: str, b: str) -> bool:
     return _NEGATIONS.isdisjoint(set(nearby) - set(short))
 
 
+def _full_places(text: str) -> str:
+    return _PLACE.sub(lambda m: _PLACES[m[0]], text)
+
+
 def _split(text: str) -> tuple[str, ...]:
     """Split a text into words that compare equal when they mean the same.
 
     "$212.5 million", "$212.5M" and "USD 212,500,000" all become ("$", "212500000").
     """
-    text = _PLACE.sub(lambda m: _PLACES[m[0]], text)
-    text = unicodedata.normalize("NFKD", text)
+    text = unicodedata.normalize("NFKD", _full_places(text))
     text = "".join(ch for ch in text if not unicodedata.combining(ch)).lower()
     text = _NOT.sub(" not", _URL_START.sub(" ", text))
-    text = _VERSION.sub(" ", _RATING_SCALE.sub(r" outof\1", text))
+    text = _VERSION.sub(" ", _RATING_SCALE.sub(r" outof\1", _MAC.sub("mac", text)))
 
     words: list[str] = []
     for m in _TOKEN.finditer(text):
@@ -147,7 +224,7 @@ _words = lru_cache(maxsize=4096)(_split)
 @lru_cache(maxsize=16)
 def _page_words(page: str) -> tuple[tuple[str, ...], str]:
     words = _split(page)
-    return words, f" {' '.join(words)} "
+    return words, _phrase(words)
 
 
 def _singular(word: str) -> str:

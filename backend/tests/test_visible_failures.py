@@ -59,7 +59,7 @@ def web(monkeypatch) -> dict:
     async def scrape(urls, cost, cache=None, **_):
         if web["error"] is not None:
             raise web["error"]
-        return [make_page(u, "SQLite is in the Public domain. " * 20) for u in urls]
+        return [make_page(u, f"{u}: SQLite is in the Public domain. " * 20) for u in urls]
 
     monkeypatch.setattr(agent.searcher, "_execute_query", execute)
     monkeypatch.setattr(agent.pipeline, "scrape_urls", scrape)

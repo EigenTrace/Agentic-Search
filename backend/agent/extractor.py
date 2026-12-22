@@ -5,7 +5,7 @@ import asyncio
 import json
 import logging
 
-from config import EXTRACT_CONCURRENCY, EXTRACT_MAX_TOKENS, EXTRACTOR_MODEL
+from config import EXTRACT_CONCURRENCY, EXTRACT_MAX_TOKENS, EXTRACTOR_MODEL, MAX_QUOTE_CHARS
 from models.schema import (
     CellValue,
     Confidence,
@@ -18,8 +18,8 @@ from models.schema import (
 from prompts.templates import EXTRACTION_PROMPT
 from utils.confidence import overall_confidence, score_cell, site_of
 from utils.dedup import best_canonical, group_names, list_words, mentions, normalize_name
-from utils.evidence import agree, fits_column, quote_found, states
-from utils.llm import CostTracker, LimitReached, ServiceFailed, call_llm
+from utils.evidence import Listing, agree, covers, fits_column, quote_found, states
+from utils.llm import AnswerCutOff, CostTracker, LimitReached, ServiceFailed, call_llm
 
 logger = logging.getLogger(__name__)
 
@@ -55,22 +55,9 @@ async def _extract_one_chunk(
     sem: asyncio.Semaphore,
 ) -> list[RawExtraction]:
     async with sem:
-        cols_with_desc = "\n".join(
-            f"- {c}: {schema.column_descriptions.get(c, '')}".rstrip(": ")
-            for c in schema.columns
-        )
-        prompt = EXTRACTION_PROMPT.format(
-            entity_type=schema.entity_type,
-            columns_with_descriptions=cols_with_desc,
-            url=chunk.source_url,
-            chunk_text=chunk.text,
-        )
         for attempt in range(2):
             try:
-                raw = await call_llm(
-                    prompt, cost=cost, max_tokens=EXTRACT_MAX_TOKENS, model=EXTRACTOR_MODEL
-                )
-                return _coerce_extractions(_complete_entries(raw), chunk, schema)
+                return _coerce_extractions(await _ask_ai(chunk, schema, cost), chunk, schema)
             except ServiceFailed:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -79,6 +66,32 @@ async def _extract_one_chunk(
                     chunk.source_url, chunk.chunk_index, attempt + 1, e,
                 )
         return []
+
+
+async def _ask_ai(chunk: TextChunk, schema: InferredSchema, cost: CostTracker) -> list[dict]:
+    """The entries that the AI finds in a chunk."""
+    cols_with_desc = "\n".join(
+        f"- {c}: {schema.column_descriptions.get(c, '')}".rstrip(": ") for c in schema.columns
+    )
+    lines = chunk.text.splitlines()
+    entries: list[dict] = []
+    # A long list can be too much for one answer. Then ask about its second half again.
+    for start in (0, len(lines) // 2):
+        text = "\n".join(lines[start:])
+        prompt = EXTRACTION_PROMPT.format(
+            entity_type=schema.entity_type,
+            columns_with_descriptions=cols_with_desc,
+            url=chunk.source_url,
+            chunk_text=f"[...]\n{text}" if start or chunk.chunk_index else text,
+        )
+        try:
+            answer = await call_llm(
+                prompt, cost=cost, max_tokens=EXTRACT_MAX_TOKENS, model=EXTRACTOR_MODEL
+            )
+            return entries + _complete_entries(answer)
+        except AnswerCutOff as e:
+            entries += _complete_entries(e.text)
+    return entries
 
 
 def _complete_entries(answer: str) -> list[dict]:
@@ -105,14 +118,13 @@ def _complete_entries(answer: str) -> list[dict]:
 
 
 def _coerce_extractions(
-    parsed: list, chunk: TextChunk, schema: InferredSchema
+    parsed: list[dict], chunk: TextChunk, schema: InferredSchema
 ) -> list[RawExtraction]:
     out: list[RawExtraction] = []
     valid_cols = {c.lower(): c for c in schema.columns}
+    listing = Listing(chunk.text, filter(None, map(_name_of, parsed)))
     for item in parsed:
-        if not isinstance(item, dict):
-            continue
-        name = (item.get("entity_name") or item.get("name") or "").strip()
+        name = _name_of(item)
         if not name or normalize_name(name) in {"unknown", "the company", "company", "n a"}:
             continue
         attrs_raw = item.get("attributes") or {}
@@ -139,7 +151,10 @@ def _coerce_extractions(
             col = valid_cols.get(k.lower())
             # Models sometimes return a comment of their own instead of a quote.
             if col and v and quote_found(str(v), chunk.text):
-                evidence[col] = str(v).strip()[:150]
+                evidence[col] = str(v).strip()[:MAX_QUOTE_CHARS]
+        for col in list(attrs):
+            if listing.is_about_another(name, evidence.get(col, ""), attrs[col]):
+                del attrs[col]
         if "name" in attrs and "name" not in evidence and mentions(chunk.text, name):
             evidence["name"] = name
         if not attrs:
@@ -156,6 +171,10 @@ def _coerce_extractions(
             )
         )
     return out
+
+
+def _name_of(entry: dict) -> str:
+    return str(entry.get("entity_name") or entry.get("name") or "").strip()
 
 
 # ----- Pass 2: merge -----
@@ -222,12 +241,10 @@ def merge_column(
     """Merge what several pages say about one column, and rate how well it is supported."""
     # Put values that agree into one group. The best proven ones go first.
     groups: list[list[RawExtraction]] = []
-    for ext in sorted(cluster, key=lambda e: -_proof(e, column)):
-        value = _value(ext, column)
-        if not value:
-            continue
+    said = sorted((e for e in cluster if _value(e, column)), key=lambda e: -_proof(e, column))
+    for ext in said[:100]:  # so that a page which repeats one name does not keep the app busy
         for group in groups:
-            if agree(value, _best_value(group, column)):
+            if agree(_value(ext, column), _best_value(group, column)):
                 group.append(ext)
                 break
         else:
@@ -238,9 +255,9 @@ def merge_column(
     # Pick the group that most websites support; ties go to the most specific value.
     groups.sort(
         key=lambda g: (
-            len(_supporting_sites(g, column)),
+            len({site_of(e.source_url) for e in _proven(g, column)}),
             _proof(g[0], column),
-            len(_best_value(g, column)),
+            _detail(_best_value(g, column)),
         ),
         reverse=True,
     )
@@ -258,7 +275,7 @@ def merge_column(
             SourceReference(
                 url=ext.source_url,
                 page_title=ext.page_title,
-                quote_snippet=ext.evidence.get(column, "")[:150],
+                quote_snippet=ext.evidence.get(column, ""),
                 scraped_at=ext.scraped_at,
             )
         )
@@ -267,7 +284,10 @@ def merge_column(
         value=best_value,
         confidence=score_cell(
             best_value,
-            supporting_sites=len(_supporting_sites(winner, column)),
+            supporting_sites=len({
+                site_of(e.source_url) for e in _proven(winner, column)
+                if covers(e.evidence[column], best_value)
+            }),
             quoted=_proof(winner[0], column) > 0,
             conflicts=conflicts,
             is_gap_fill=is_gap_fill,
@@ -287,8 +307,15 @@ def _proof(ext: RawExtraction, column: str) -> int:
     return 2 if states(quote, _value(ext, column)) else 1 if quote else 0
 
 
-def _supporting_sites(group: list[RawExtraction], column: str) -> set[str]:
-    return {site_of(e.source_url) for e in group if _proof(e, column) == 2}
+def _proven(group: list[RawExtraction], column: str) -> list[RawExtraction]:
+    return [e for e in group if _proof(e, column) == 2]
+
+
+def _detail(value: str) -> tuple[int, int]:
+    """More for numbers and proper names: "GPL-2.0" says more than "free and open source"."""
+    # The first letter may be a capital only because a sentence starts there.
+    exact = sum(any(c.isdigit() or c.isupper() for c in word) for word in value[1:].split())
+    return exact, len(value)
 
 
 def _best_value(group: list[RawExtraction], column: str) -> str:
@@ -307,7 +334,7 @@ def _collect_unique_sources(cluster: list[RawExtraction]) -> list[SourceReferenc
             SourceReference(
                 url=ext.source_url,
                 page_title=ext.page_title,
-                quote_snippet=next(iter(ext.evidence.values()), "")[:150],
+                quote_snippet=next(iter(ext.evidence.values()), ""),
                 scraped_at=ext.scraped_at,
             )
         )

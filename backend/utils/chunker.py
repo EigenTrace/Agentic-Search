@@ -1,6 +1,7 @@
 """Splits pages into chunks for the AI, and chooses the chunks that it gets."""
 from __future__ import annotations
 
+import re
 import textwrap
 from itertools import islice, zip_longest
 
@@ -17,10 +18,31 @@ def choose_chunks(pages: list[ScrapedPage]) -> list[TextChunk]:
     per_page = [
         # Very short chunks are likely a menu or a footer.
         [c for c in chunk_text(page) if len(c.text) >= MIN_CHUNK_LENGTH]
-        for page in pages
+        for page in without_copies(pages)
     ]
     in_turn = (c for turn in zip_longest(*per_page) for c in turn if c is not None)
     return list(islice(in_turn, MAX_CHUNKS_PER_RUN))
+
+
+def without_copies(pages: list[ScrapedPage]) -> list[ScrapedPage]:
+    """Leave out pages that repeat most of another page.
+
+    One article on two websites is one source. Read twice, it would count as two that agree.
+    """
+    kept: dict[int, set[int]] = {}
+    phrases = [_phrases(page.content) for page in pages]
+    # Start with the longest, so that a page is left out and not the one that it repeats.
+    for i in sorted(range(len(pages)), key=lambda i: -len(phrases[i])):
+        own = phrases[i]
+        if not own or all(len(own & other) < 0.7 * len(own) for other in kept.values()):
+            kept[i] = own
+    return [page for i, page in enumerate(pages) if i in kept]
+
+
+def _phrases(text: str) -> set[int]:
+    """Every five words in a row, near the top of a text."""
+    words = re.findall(r"\w+", (text or "")[:10 * CHUNK_SIZE].lower())
+    return {hash(tuple(words[i : i + 5])) for i in range(len(words) - 4)}
 
 
 def chunk_text(

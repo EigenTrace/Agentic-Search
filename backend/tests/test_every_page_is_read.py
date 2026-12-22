@@ -101,6 +101,36 @@ async def test_a_list_that_was_cut_off_keeps_its_complete_entries(web, monkeypat
     assert names <= {entry["entity_name"] for entry in entries}
 
 
+async def test_a_long_list_is_read_to_its_end(web, monkeypatch):
+    """The AI finds a tool on every line, which is far more than one answer can hold."""
+
+    def answer(prompt: str) -> str:
+        names = re.findall(r"Section\d+ of website3 ", prompt)
+        return json.dumps([
+            {
+                "entity_name": name.strip(),
+                "attributes": {"name": name.strip(), "license": name + "and more " * 40},
+                "evidence": {"name": name.strip()},
+            }
+            for name in names
+        ])
+
+    service = AIService(answer)
+    monkeypatch.setattr(utils.llm, "_client", service.client())
+    schema = InferredSchema(entity_type="tool", columns=["name", "license"])
+    page = PAGES["https://site3.example/tools"]
+    first = chunk_text(page)[0].text
+    result = await refine_with_schema("database tools", schema, None)
+    names = {row.entity_name for row in result.entities}
+    assert set(re.findall(r"Section\d+ of website3", first)) <= names
+
+
+async def test_words_that_a_visitor_sees_apart_stay_apart(attacker):  # noqa: F811
+    """In the second real search, a page said "Python3,3236 months ago"."""
+    text = await read(f"http://localhost:{attacker.port}/list")
+    assert "Python 3,323 6 months ago" in text
+
+
 async def test_a_page_that_asks_for_a_human_is_not_read(attacker):  # noqa: F811
     pytest.importorskip("playwright")
     text = await read(f"http://localhost:{attacker.port}/robot-check", browser=True)

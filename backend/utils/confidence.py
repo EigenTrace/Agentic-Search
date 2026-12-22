@@ -11,6 +11,7 @@ _SPECIFIC_PATTERNS = [
     re.compile(r"\b\d{4}\b"),            # year
     re.compile(r"\b\d+(\.\d+)?\s?(%|m|b|million|billion|k)\b", re.IGNORECASE),
     re.compile(r"\b\d+(\.\d+)?\b"),      # any number
+    re.compile(r"[^\W_]\.[^\W\d_]{2,}"),  # web address
 ]
 _VAGUE_TOKENS = {"various", "many", "several", "popular", "well-known", "unknown", "tbd", "n/a"}
 

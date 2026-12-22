@@ -20,10 +20,13 @@ _SUFFIX_PATTERN = re.compile(
 _APOSTROPHES = re.compile(r"['’`]")
 _PUNCT_PATTERN = re.compile(r"[^\w\s]")
 
+# "YugabyteDB" and "Yugabyte" are one database. Short names stay as they are.
+_DB_ENDING = re.compile(r"(?<=\w{8})db\b")
+
 # Words that do not tell two names apart: "Tempus" and "Tempus AI" are one company, and
 # "Cassandra" and "Apache Cassandra" are one database.
 _GENERIC_WORDS = frozenset(
-    "the ai apache app community database db edition lab labs platform software tech "
+    "the ai apache app community database db edition lab labs oss platform software tech "
     "technologies technology".split()
 )
 # Common short names that no spelling rule connects to the full name
@@ -34,7 +37,7 @@ def normalize_name(name: str) -> str:
     n = unicodedata.normalize("NFKD", name or "")
     n = "".join(ch for ch in n if not unicodedata.combining(ch)).lower().strip()
     n = _SUFFIX_PATTERN.sub("", n)
-    n = _PUNCT_PATTERN.sub(" ", _APOSTROPHES.sub("", n))
+    n = _DB_ENDING.sub("", _PUNCT_PATTERN.sub(" ", _APOSTROPHES.sub("", n)))
     return " ".join(_ALIASES.get(w, w) for w in n.split())
 
 
@@ -105,10 +108,13 @@ def mentions(text: str, name: str, generic: frozenset[str] = frozenset()) -> boo
 
 
 def best_canonical(names: list[str]) -> str:
-    """The name that is used most. If several are, the one with the most capitalised words."""
+    """The name that is used most. If several are, the one with the most capitalised words.
+
+    A note, as in "TiDB (OSS)", is not part of a name.
+    """
     times = Counter(names)
 
-    def score(n: str) -> tuple[int, int, int, str]:
+    def score(n: str) -> tuple[int, bool, int, int, str]:
         proper = sum(1 for w in n.split() if w[:1].isupper())
-        return (times[n], proper, len(n), n)
+        return (times[n], "(" not in n, proper, len(n), n)
     return max(times, key=score)

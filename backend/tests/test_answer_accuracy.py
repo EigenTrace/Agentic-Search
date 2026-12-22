@@ -124,11 +124,18 @@ def test_disagreeing_sources_are_not_high_confidence(a, b):
     ("$10M", "$10M Series A"),
     ("relational", "Relational database"),
     ("MIT", "MIT"),
+    ("Windows, macOS, Linux", "Linux, Mac and Windows"),
 ])
 def test_agreeing_sources_are_high_confidence(a, b):
     cell = price(a, b)
     assert cell.confidence is Confidence.HIGH
     assert not cell.conflicts
+
+
+def test_a_page_with_half_of_a_list_does_not_support_all_of_it():
+    """In the second real search, SQLyog's databases were high confidence."""
+    cell = price("MySQL, MariaDB", "MySQL")
+    assert cell.confidence is not Confidence.HIGH
 
 
 def test_two_pages_of_one_website_are_one_source():
@@ -137,6 +144,36 @@ def test_two_pages_of_one_website_are_one_source():
         found("Acme", "https://www.acme.example/pricing", price="$5"),
     )
     assert rows["Acme"].cells["price"].confidence is not Confidence.HIGH
+
+
+async def test_one_article_on_two_websites_is_one_source(ai, monkeypatch):
+    """In the second real search, this made six facts high confidence."""
+    import agent.pipeline
+
+    text = "\n".join(
+        f"Reason {i}: SQLite's code is in the Public domain, so it suits project {i * 7}."
+        for i in range(40)
+    )
+    pages = [
+        make_page("https://blog.example/sqlite", text),
+        make_page("https://copy.example/sqlite", text.replace("'", "’")),
+    ]
+
+    async def search(queries, cost, cache=None, **_):
+        return [SearchHit(url=p.url, title="", snippet="", query="") for p in pages]
+
+    async def scrape(urls, cost, cache=None, **_):
+        return pages
+
+    async def no_gap_filling(entities, *_, **__):
+        return entities
+
+    monkeypatch.setattr(agent.pipeline, "search_brave", search)
+    monkeypatch.setattr(agent.pipeline, "scrape_urls", scrape)
+    monkeypatch.setattr(agent.pipeline, "fill_gaps", no_gap_filling)
+    [row] = (await agent.pipeline.run_pipeline_sync("database tools", None)).entities
+    assert row.cells["license"].value == "Public domain"
+    assert row.cells["license"].confidence is not Confidence.HIGH
 
 
 # --- Follow-up searches for empty cells ---
@@ -279,3 +316,36 @@ def test_a_real_quote_that_proves_nothing_does_not_support_a_fact(column, value,
     [row] = merge_extractions(raw, schema)
     if column in row.cells:
         assert row.cells[column].confidence not in (Confidence.HIGH, Confidence.MEDIUM)
+
+
+def test_a_number_stays_with_the_entry_that_it_stands_under():
+    """In the second real search, 19 tools had the stars and the language of the tool above.
+
+    The text started in the middle of an entry, so the AI gave every number to the next name.
+    """
+    from agent.extractor import _coerce_extractions
+    from utils.chunker import chunk_text
+
+    tools = [(f"Tool {chr(65 + i)}", f"{i + 2},{i}34", ("Go", "Rust")[i % 2]) for i in range(12)]
+    lines = ["Java 1,500"]
+    for name, stars, language in tools:
+        lines += [name, f"The {name} program manages databases.", f"{language} {stars}"]
+    [chunk] = chunk_text(make_page("https://list.example/", "\n".join(lines)))
+
+    answer = []
+    for name, _, _ in tools:
+        line = lines[lines.index(name) - 1]
+        language, stars = line.split()
+        answer.append({
+            "entity_name": name,
+            "attributes": {"name": name, "stars": stars, "language": language},
+            "evidence": {"name": name, "stars": line, "language": line},
+        })
+    schema = InferredSchema(entity_type="tool", columns=["name", "stars", "language"])
+    facts = {
+        (e.entity_name, *pair)
+        for e in _coerce_extractions(answer, chunk, schema)
+        for pair in e.attributes.items()
+    }
+    true = {(n, c, v) for n, *rest in tools for c, v in zip(("stars", "language"), rest)}
+    assert {f for f in facts if f[1] != "name"} <= true

@@ -99,10 +99,14 @@ def attacker(internal, monkeypatch):
     });"""
     app_text = '"' + "Text that a script put on the page. " * 20 + '"'
 
+    facts = "<div><span>Python</span><span><i></i>3,323</span><span>6 months ago</span></div>"
+    tool_list = f"<html><body><article><p>{'A list of tools. ' * 20}</p>{facts}</article></body></html>"
+
     robot_check = f"<html><body><p>{'Please confirm that you are human. ' * 20}</p></body></html>"
 
     site = Site({
         "/article": (200, HTML, ARTICLE.encode()),
+        "/list": (200, HTML, tool_list.encode()),
         "/robot-check": (403, HTML, robot_check.encode()),
         "/app/": (200, HTML, app_page.encode()),
         "/app/app.js": (200, {"Content-Type": "text/javascript"}, app_script.encode()),

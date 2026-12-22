@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timezone
 
 from agent.extractor import merge_column
-from config import EXTRACTOR_MODEL, MAX_GAP_SEARCHES
+from config import EXTRACTOR_MODEL, MAX_GAP_SEARCHES, MAX_QUOTE_CHARS
 from models.schema import (
     Confidence,
     EntityRow,
@@ -16,7 +16,7 @@ from models.schema import (
 )
 from prompts.templates import GAP_FILL_PROMPT
 from utils.cache import CacheDB
-from utils.chunker import chunk_text
+from utils.chunker import chunk_text, without_copies
 from utils.confidence import overall_confidence
 from utils.dedup import list_words, mentions
 from utils.evidence import fits_column, quote_found
@@ -77,7 +77,7 @@ async def fill_gaps(
         ]
         # Each page gives one answer: a page that says something twice is still one source.
         answers: list[RawExtraction] = []
-        for page in relevant[:2]:
+        for page in without_copies(relevant)[:2]:
             answer = await _ask_page(page, entity.entity_name, column, col_desc, cost)
             if answer is not None:
                 answers.append(answer)
@@ -121,7 +121,9 @@ async def _ask_page(
             return RawExtraction(
                 entity_name=entity_name,
                 attributes={column: value},
-                evidence={column: quote[:150]} if quote_found(quote, chunk.text) else {},
+                evidence=(
+                    {column: quote[:MAX_QUOTE_CHARS]} if quote_found(quote, chunk.text) else {}
+                ),
                 source_url=chunk.source_url,
                 page_title=chunk.page_title,
                 chunk_index=chunk.chunk_index,

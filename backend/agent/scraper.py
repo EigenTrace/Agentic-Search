@@ -125,22 +125,11 @@ async def _fetch_with_httpx(url: str, client: httpx.AsyncClient) -> Optional[Scr
     content_type = resp.headers.get("content-type", "")
     if "html" not in content_type and "text" not in content_type:
         return None
-    try:
-        extracted = trafilatura.extract(
-            resp.text,
-            include_tables=True,
-            include_links=False,
-            include_comments=False,
-            favor_recall=True,
-        ) or ""
-    except Exception as e:  # noqa: BLE001
-        logger.info("trafilatura failed %s: %s", url, e)
-        extracted = ""
-    title = _extract_title(resp.text)
+    extracted = _extract_text(resp.text, url)
     return ScrapedPage(
         url=url,
-        title=title,
-        content=extracted.strip(),
+        title=_extract_title(resp.text),
+        content=extracted,
         scraped_at=_now_iso(),
         method="httpx",
         content_length=len(extracted),
@@ -181,20 +170,11 @@ async def _fetch_with_playwright(url: str, client: httpx.AsyncClient) -> Optiona
     except Exception as e:  # noqa: BLE001
         logger.info("Playwright failed %s: %s", url, e)
         return None
-    try:
-        extracted = trafilatura.extract(
-            html,
-            include_tables=True,
-            include_links=False,
-            include_comments=False,
-            favor_recall=True,
-        ) or ""
-    except Exception:  # noqa: BLE001
-        extracted = ""
+    extracted = _extract_text(html, url)
     return ScrapedPage(
         url=url,
         title=title or "",
-        content=extracted.strip(),
+        content=extracted,
         scraped_at=_now_iso(),
         method="playwright",
         content_length=len(extracted),
@@ -260,6 +240,25 @@ async def _robots_allows(
         return rp.can_fetch(USER_AGENT, url)
     except Exception:  # noqa: BLE001
         return True
+
+
+# "<b>Stars</b><b>4.5k</b>" has no space, but a visitor sees two words.
+_TAGS_THAT_TOUCH = re.compile(r"(</[\w-]+>)(?=<\w)")
+
+
+def _extract_text(html: str, url: str) -> str:
+    try:
+        text = trafilatura.extract(
+            _TAGS_THAT_TOUCH.sub(r"\1 ", html),
+            include_tables=True,
+            include_links=False,
+            include_comments=False,
+            favor_recall=True,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.info("trafilatura failed %s: %s", url, e)
+        return ""
+    return (text or "").strip()
 
 
 _TITLE_START = re.compile(r"<title", re.IGNORECASE)

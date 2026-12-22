@@ -54,7 +54,8 @@ class AIService:
         # Thinking counts toward max_tokens. An answer that does not fit is cut off.
         room = max(0, body["max_tokens"] - used) * 4
         stop_reason = "end_turn" if len(text) <= room else "max_tokens"
-        content.append({"type": "text", "text": text[:room]})
+        text = text[:room]
+        content.append({"type": "text", "text": text})
         return httpx.Response(200, json={
             "id": "msg_1", "type": "message", "role": "assistant", "model": model,
             "content": content, "stop_reason": self.stop_reason or stop_reason,

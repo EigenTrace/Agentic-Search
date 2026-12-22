@@ -6,13 +6,16 @@ import json
 import pytest
 
 import config
-from agent.extractor import _complete_entries, merge_extractions
+import utils.llm
+from agent.extractor import _complete_entries, extract_from_chunks, merge_extractions
 from agent.pipeline import run_pipeline_sync
 from models.schema import Confidence, InferredSchema, RawExtraction
+from tests.ai_service import AIService
 from tests.conftest import NOW, make_page
 from tests.test_every_page_is_read import PAGES, no_pause, web  # noqa: F401 (fixture)
 from utils.chunker import choose_chunks, chunk_text
-from utils.evidence import agree, fits_column, states
+from utils.dedup import best_canonical, same_entity
+from utils.evidence import Listing, agree, covers, fits_column, states
 from utils.llm import CostTracker
 
 LINE = "One more line about a useful program."
@@ -21,9 +24,9 @@ LINE = "One more line about a useful program."
 
 
 def pages_of(*sizes: int):
-    """One page for each number of chunks."""
+    """One page for each number of chunks, each with a text of its own."""
     return [
-        make_page(f"https://site{i}.example/", "\n".join([LINE] * (size * 100)))
+        make_page(f"https://site{i}.example/", "\n".join([f"{LINE} {i}"] * (size * 90)))
         for i, size in enumerate(sizes)
     ]
 
@@ -41,6 +44,21 @@ def test_a_search_reads_a_limited_number_of_chunks():
 
 def test_a_menu_is_not_worth_an_ai_call():
     assert choose_chunks([make_page("https://a.example/", "Home\nPrices\nContact")]) == []
+
+
+def article(first: int, last: int) -> str:
+    return "\n".join(f"Paragraph {i} is about program {i * 7}." for i in range(first, last))
+
+
+def test_an_article_on_two_websites_is_read_once():
+    pages = [
+        make_page("https://short.example/", article(0, 60)),
+        make_page("https://first.example/", "By Kim\n" + article(0, 200)),
+        make_page("https://copy.example/", article(0, 200) + "\nFirst seen on first.example"),
+        make_page("https://other.example/", article(150, 400)),
+    ]
+    read = {c.source_url for c in choose_chunks(pages)}
+    assert read == {"https://copy.example/", "https://other.example/"}
 
 
 @pytest.mark.parametrize("content", [
@@ -115,6 +133,41 @@ def test_an_answer_without_entries_is_asked_again(answer):
         _complete_entries(answer)
 
 
+async def test_a_list_that_does_not_fit_into_one_answer_is_read_to_its_end(monkeypatch):
+    names = [f"Program {i}" for i in range(48)]
+
+    def answer(prompt: str) -> str:
+        return json.dumps([
+            {
+                "entity_name": name,
+                "attributes": {"license": f"License {name[8:]} " + "and more " * 60},
+                "evidence": {},
+            }
+            for name in names if f"{name}\n" in prompt
+        ])
+
+    service = AIService(answer)
+    monkeypatch.setattr(utils.llm, "_client", service.client())
+    schema = InferredSchema(entity_type="tool", columns=["license"])
+    page = make_page("https://a.example/", "\n".join(f"{LINE}\n{name}" for name in names) + "\n")
+    [chunk] = chunk_text(page)
+    found = await extract_from_chunks([chunk], schema, CostTracker())
+    assert {e.entity_name for e in found} == set(names)
+    assert len(service.requests) == 2
+
+
+async def test_a_search_that_finds_only_long_lists_fits_the_budget(web, monkeypatch):  # noqa: F811
+    """Every answer is cut off, so the app asks about every piece of text twice."""
+    entry = {"entity_name": "DBeaver", "attributes": {"description": "A client " * 20}}
+    entries = json.dumps([entry] * 400)
+    service = AIService(lambda prompt: entries if "(from " in prompt else "[]")
+    monkeypatch.setattr(utils.llm, "_client", service.client())
+    cost = CostTracker(max_usd=config.RUN_BUDGET_USD)
+    result = await run_pipeline_sync("database tools", None, cost)
+    assert result.entities
+    assert len(service.requests) > 2 * config.MAX_CHUNKS_PER_RUN
+
+
 # --- Quotes and values ---
 
 
@@ -142,6 +195,43 @@ def test_a_quote_that_does_not_give_the_value(quote, value):
     assert not states(quote, value)
 
 
+LIST = """\
+Clients
+Stars 2.6k, updated 3 days ago
+2. alphacli Go
+A client that is faster than betacli and works with every database that you may know.
+Stars 1.1k
+3. betacli
+Stars 2.6k
+Version 2 supports every database, and it was written in 2019 by the team of gammacli.
+4. gammacli
+Stars 2.6k
+"""
+
+
+@pytest.mark.parametrize("name, quote, value, another", [
+    ("alphacli", "Stars 1.1k", "1.1k", False),
+    ("alphacli", "Stars 2.6k, updated 3 days ago", "2.6k", True),   # above the name
+    ("betacli", "Stars 1.1k", "1,100", False),                      # its name stands above too
+    ("betacli", "Stars 2.6k", "2.6k", False),
+    ("gammacli", "Stars 1.1k", "1.1k", True),
+    ("gammacli", "Stars: 1.1k", "1.1k", True),
+    ("gammacli", "the most popular client", "1.1k", True),          # only the value is found
+    ("gammacli", "Stars 2.6k", "2.6k", False),                      # above, but below as well
+    ("gammacli", "Version 2 supports every database", "2", False),  # part of a sentence
+    ("gammacli", "Clients", "Client", False),                       # a heading for all of them
+    ("deltacli", "Stars 1.1k", "1.1k", False),                      # the name is not there
+])
+def test_a_number_above_a_name_is_about_another_entry(name, quote, value, another):
+    listing = Listing(LIST, ["alphacli", "betacli", "gammacli"])
+    assert listing.is_about_another(name, quote, value) is another
+
+
+def test_a_page_about_one_thing_may_start_with_its_numbers():
+    page = "7.4k stars\nLatest release: 7.4.0\nDbGate\nA database manager"
+    assert not Listing(page, ["DbGate"]).is_about_another("DbGate", "7.4k stars", "7.4k")
+
+
 @pytest.mark.parametrize("a, b", [
     ("GPL-2.0", "GPLv2"), ("GPL v3", "GNU GPL 3.0"), ("v24.3", "24.3"), ("4.0/5", "4/5"),
 ])
@@ -152,6 +242,35 @@ def test_versions_that_agree(a, b):
 @pytest.mark.parametrize("a, b", [("GPLv2", "GPLv3"), ("2.1", "2.10"), ("v2", "v20")])
 def test_versions_that_disagree(a, b):
     assert not agree(a, b)
+
+
+@pytest.mark.parametrize("a, b", [
+    ("Windows, macOS, Linux", "Linux, macOS and Windows"),
+    ("MySQL & PostgreSQL", "PostgreSQL, SQLite, MySQL"),
+])
+def test_the_order_of_a_list_does_not_matter(a, b):
+    assert agree(a, b) and agree(b, a)
+
+
+@pytest.mark.parametrize("a, b", [
+    ("Windows, Linux", "Windows, macOS"),
+    ("Windows, Linux", "Linux, Windows, not macOS"),
+    ("2,000 users", "users 2,000"),
+    ("from MySQL to PostgreSQL", "from PostgreSQL to MySQL"),
+])
+def test_other_values_must_have_the_same_words_in_the_same_order(a, b):
+    assert not agree(a, b) and not agree(b, a)
+
+
+@pytest.mark.parametrize("quote, value, whole", [
+    ("for MySQL and MariaDB", "MySQL, MariaDB", True),
+    ("for MySQL", "MySQL, MariaDB", False),
+    ("runs on Windows", "Windows, macOS and Linux", False),
+    ("raised $10M", "$10M Series A", True),
+    ("based in San Francisco, CA", "San Francisco, California", True),
+])
+def test_a_quote_supports_only_a_value_that_it_covers(quote, value, whole):
+    assert covers(quote, value) is whole
 
 
 @pytest.mark.parametrize("column, value, fits", [
@@ -166,6 +285,16 @@ def test_versions_that_disagree(a, b):
 ])
 def test_a_website_must_be_an_address(column, value, fits):
     assert fits_column(column, value) is fits
+
+
+@pytest.mark.parametrize("value, fits", [
+    ("2 days ago", False),
+    ("Last commit an hour ago", False),
+    ("26.2 (2 days ago)", True),
+    ("December 2026", True),
+])
+def test_an_age_is_not_a_date(value, fits):
+    assert fits_column("latest_release", value) is fits
 
 
 # --- Rows ---
@@ -197,3 +326,22 @@ def test_a_row_has_the_name_that_most_pages_use():
         [said(n, f"https://{i}.example/", "GPL", "GPL") for i, n in enumerate(names)], schema
     )
     assert row.entity_name == "DBeaver"
+
+
+def test_an_exact_value_wins_over_a_vague_one():
+    schema = InferredSchema(entity_type="tool", columns=["license"])
+    [row] = merge_extractions([
+        said("HeidiSQL", "https://a.example/", "Free and open source", "free and open source"),
+        said("HeidiSQL", "https://b.example/", "GPL-2.0", "GPL-2.0"),
+    ], schema)
+    assert row.cells["license"].value == "GPL-2.0"
+
+
+@pytest.mark.parametrize("a, b, same", [
+    ("TiDB", "TiDB (OSS)", True),
+    ("YugabyteDB (OSS)", "Yugabyte", True),
+    ("QuestDB", "Quest Software", False),
+])
+def test_short_and_long_names_of_a_database(a, b, same):
+    assert same_entity(a, b) is same
+    assert not same or best_canonical([a, b]) == min(a, b, key=lambda n: "(" in n)

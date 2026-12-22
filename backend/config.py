@@ -39,6 +39,7 @@ MIN_CHUNK_LENGTH = 300
 CHUNK_SIZE = 4000
 CHUNK_OVERLAP = 200
 EXTRACT_MAX_TOKENS = 3000
+MAX_QUOTE_CHARS = 300
 
 # Spending limits. Anyone who can open the app can start a run, and every run costs AI
 # tokens and search calls. These decide the most that visitors can spend.

@@ -51,6 +51,14 @@ class ServiceFailed(Exception):
     """The AI model or the web search did not work. The message is written for the visitor."""
 
 
+class AnswerCutOff(Exception):
+    """An answer was longer than allowed. `text` is the part that arrived."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__("the answer was cut off")
+        self.text = text
+
+
 AI_NOT_SET_UP = "This site's AI service is not set up correctly. Please tell the site owner."
 AI_NOT_WORKING = "The AI service is not working right now. Please try again later."
 AI_DECLINED = "The AI service declined this question. Please try a different one."
@@ -159,15 +167,17 @@ async def call_llm(
         cost.record_llm(chosen_model, usage.input_tokens, usage.output_tokens)
     if resp.stop_reason == "refusal":
         raise ServiceFailed(AI_DECLINED)
-    if resp.stop_reason == "max_tokens":
-        logger.warning(
-            "An answer of model %s was cut off at %d tokens", chosen_model, kwargs["max_tokens"]
-        )
     text_parts = []
     for block in resp.content:
         if getattr(block, "type", None) == "text":
             text_parts.append(block.text)
-    return "".join(text_parts).strip()
+    text = "".join(text_parts).strip()
+    if resp.stop_reason == "max_tokens":
+        logger.info(
+            "An answer of model %s was cut off at %d tokens", chosen_model, kwargs["max_tokens"]
+        )
+        raise AnswerCutOff(text)
+    return text
 
 
 def _service_failure(model: str, error: Exception) -> ServiceFailed:
