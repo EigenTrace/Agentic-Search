@@ -5,6 +5,7 @@ const STAGES = [
   { id: 'extracting', label: 'Extract' },
   { id: 'resolving', label: 'Merge' },
   { id: 'gap_filling', label: 'Fill Gaps' },
+  { id: 'synthesizing', label: 'Suggest' },
   { id: 'done', label: 'Done' },
 ];
 

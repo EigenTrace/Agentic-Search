@@ -155,10 +155,8 @@ def _coerce_extractions(
         for col in list(attrs):
             if listing.is_about_another(name, evidence.get(col, ""), attrs[col]):
                 del attrs[col]
-        if "name" in attrs and "name" not in evidence and mentions(chunk.text, name):
-            evidence["name"] = name
-        if not attrs:
-            continue
+        if not mentions(evidence.get("name", ""), name):
+            evidence["name"] = name if mentions(chunk.text, name) else ""
         out.append(
             RawExtraction(
                 entity_name=name,
@@ -189,34 +187,27 @@ def merge_extractions(
     if not raw:
         return []
 
-    group = group_names(
-        [e.entity_name for e in raw], generic=list_words(query, schema.entity_type)
-    )
+    generic = list_words(query, schema.entity_type)
+    group = group_names([e.entity_name for e in raw], generic)
     clusters: dict[str, list[RawExtraction]] = {}
     for ext in raw:
         clusters.setdefault(group[ext.entity_name], []).append(ext)
 
     entities: list[EntityRow] = []
     for cluster in clusters.values():
-        # Skip clusters that look like noise (single-mention vague names)
-        canonical = best_canonical([e.entity_name for e in cluster])
+        canonical = best_canonical([e.entity_name for e in cluster], generic)
         cells: dict[str, CellValue] = {}
         for col in schema.columns:
-            cell = merge_column(col, cluster)
+            cell = merge_column(col, cluster) if col != "name" else None
             if cell is not None:
                 cells[col] = cell
 
-        if not cells or len(cells) == 1 and "name" in cells:
+        if not cells:
             # No useful attributes — drop.
             continue
 
-        # Ensure name cell exists; set it to canonical.
         if "name" in schema.columns:
-            cells["name"] = CellValue(
-                value=canonical,
-                confidence=cells.get("name").confidence if "name" in cells else Confidence.MEDIUM,
-                sources=cells.get("name").sources if "name" in cells else _collect_unique_sources(cluster),
-            )
+            cells["name"] = _name_cell(canonical, cluster)
 
         overall = overall_confidence([c.confidence for c in cells.values()])
         entities.append(EntityRow(
@@ -265,21 +256,6 @@ def merge_column(
     best_value = _best_value(winner, column)
     conflicts = [_best_value(g, column) for g in others][:5]
 
-    sources: list[SourceReference] = []
-    seen_urls: set[str] = set()
-    for ext in winner:
-        if ext.source_url in seen_urls:
-            continue
-        seen_urls.add(ext.source_url)
-        sources.append(
-            SourceReference(
-                url=ext.source_url,
-                page_title=ext.page_title,
-                quote_snippet=ext.evidence.get(column, ""),
-                scraped_at=ext.scraped_at,
-            )
-        )
-
     return CellValue(
         value=best_value,
         confidence=score_cell(
@@ -292,8 +268,19 @@ def merge_column(
             conflicts=conflicts,
             is_gap_fill=is_gap_fill,
         ),
-        sources=sources,
+        sources=_sources(winner, column),
         conflicts=conflicts or None,
+    )
+
+
+def _name_cell(name: str, cluster: list[RawExtraction]) -> CellValue:
+    """Every page that says the name proves it, even if the page spells it differently."""
+    said = [e for e in cluster if e.evidence.get("name")]
+    sites = len({site_of(e.source_url) for e in said})
+    return CellValue(
+        value=name,
+        confidence=[Confidence.UNVERIFIED, Confidence.MEDIUM, Confidence.HIGH][min(sites, 2)],
+        sources=_sources(said or cluster, "name"),
     )
 
 
@@ -323,22 +310,20 @@ def _best_value(group: list[RawExtraction], column: str) -> str:
     return max((_proof(e, column), len(_value(e, column)), _value(e, column)) for e in group)[2]
 
 
-def _collect_unique_sources(cluster: list[RawExtraction]) -> list[SourceReference]:
-    seen: set[str] = set()
-    out: list[SourceReference] = []
-    for ext in cluster:
-        if ext.source_url in seen:
-            continue
-        seen.add(ext.source_url)
-        out.append(
-            SourceReference(
-                url=ext.source_url,
-                page_title=ext.page_title,
-                quote_snippet=next(iter(ext.evidence.values()), ""),
-                scraped_at=ext.scraped_at,
-            )
+def _sources(extractions: list[RawExtraction], column: str) -> list[SourceReference]:
+    """The pages that say it, each with its first quote."""
+    first: dict[str, RawExtraction] = {}
+    for ext in extractions:
+        first.setdefault(ext.source_url, ext)
+    return [
+        SourceReference(
+            url=ext.source_url,
+            page_title=ext.page_title,
+            quote_snippet=ext.evidence.get(column, ""),
+            scraped_at=ext.scraped_at,
         )
-    return out
+        for ext in first.values()
+    ]
 
 
 def _confidence_rank(c: Confidence) -> int:

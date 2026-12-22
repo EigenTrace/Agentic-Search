@@ -30,6 +30,27 @@ function exportCSV(entities, columns, query) {
   URL.revokeObjectURL(url);
 }
 
+const UNITS = { k: 1e3, m: 1e6, million: 1e6, b: 1e9, billion: 1e9 };
+
+// "9,570", "52.7k" and "$1.2 million" as numbers. null if a value does not start with one.
+function leadingNumber(value) {
+  const found = value.match(/^[^\w\s]?\s?(\d[\d,]*(?:\.\d+)?)\s?([a-z]*)/i);
+  if (!found) return null;
+  return Number(found[1].replace(/,/g, '')) * (UNITS[found[2].toLowerCase()] || 1);
+}
+
+// Numbers come before words.
+function compareValues(a, b) {
+  const na = leadingNumber(a);
+  const nb = leadingNumber(b);
+  if (na !== nb) {
+    if (na === null) return 1;
+    if (nb === null) return -1;
+    return na - nb;
+  }
+  return a.localeCompare(b, undefined, { numeric: true });
+}
+
 export default function ResultsTable({
   schema, entities, isPartial, onCellClick, query, onEditSchema,
 }) {
@@ -42,11 +63,11 @@ export default function ResultsTable({
     if (!sortColumn) return entities;
     const sign = sortDir === 'asc' ? 1 : -1;
     return [...entities].sort((a, b) => {
-      const va = (a.cells?.[sortColumn]?.value || '').toLowerCase();
-      const vb = (b.cells?.[sortColumn]?.value || '').toLowerCase();
+      const va = a.cells?.[sortColumn]?.value || '';
+      const vb = b.cells?.[sortColumn]?.value || '';
       if (!va && vb) return 1;
       if (va && !vb) return -1;
-      return sign * va.localeCompare(vb);
+      return sign * compareValues(va, vb);
     });
   }, [entities, sortColumn, sortDir]);
 
@@ -63,7 +84,7 @@ export default function ResultsTable({
 
   return (
     <div className="border border-white/10 rounded-lg bg-bg-panel overflow-hidden">
-      <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-white/10">
         <div className="flex items-center gap-3">
           <h2 className="text-sm font-medium text-white/80">
             Results <span className="text-white/40">({entities.length})</span>
@@ -100,9 +121,9 @@ export default function ResultsTable({
           </button>
         </div>
       </div>
-      <div className="overflow-x-auto">
+      <div className="max-h-[80vh] overflow-auto">
         <table className="w-full font-mono text-sm">
-          <thead>
+          <thead className="sticky top-0">
             <tr className="border-b border-white/10 bg-bg-subtle">
               {columns.map((col) => (
                 <th

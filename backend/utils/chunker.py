@@ -25,18 +25,20 @@ def choose_chunks(pages: list[ScrapedPage]) -> list[TextChunk]:
 
 
 def without_copies(pages: list[ScrapedPage]) -> list[ScrapedPage]:
-    """Leave out pages that repeat most of another page.
+    """Leave out pages that are a copy of an earlier one.
 
     One article on two websites is one source. Read twice, it would count as two that agree.
+    A page that is only one part of a longer page stays, because it can be the official one.
     """
-    kept: dict[int, set[int]] = {}
-    phrases = [_phrases(page.content) for page in pages]
-    # Start with the longest, so that a page is left out and not the one that it repeats.
-    for i in sorted(range(len(pages)), key=lambda i: -len(phrases[i])):
-        own = phrases[i]
-        if not own or all(len(own & other) < 0.7 * len(own) for other in kept.values()):
-            kept[i] = own
-    return [page for i, page in enumerate(pages) if i in kept]
+    kept: list[ScrapedPage] = []
+    seen: list[set[int]] = []
+    for page in pages:
+        own = _phrases(page.content)
+        if own and any(len(own & p) >= 0.7 * max(len(own), len(p)) for p in seen):
+            continue
+        kept.append(page)
+        seen.append(own)
+    return kept
 
 
 def _phrases(text: str) -> set[int]:

@@ -19,6 +19,7 @@ _SUFFIX_PATTERN = re.compile(
 )
 _APOSTROPHES = re.compile(r"['’`]")
 _PUNCT_PATTERN = re.compile(r"[^\w\s]")
+_NOTE = re.compile(r"\s*\(([^()]+)\)$")
 
 # "YugabyteDB" and "Yugabyte" are one database. Short names stay as they are.
 _DB_ENDING = re.compile(r"(?<=\w{8})db\b")
@@ -107,14 +108,17 @@ def mentions(text: str, name: str, generic: frozenset[str] = frozenset()) -> boo
     return f" {' '.join(needed)} " in f" {normalize_name(text)} "
 
 
-def best_canonical(names: list[str]) -> str:
-    """The name that is used most. If several are, the one with the most capitalised words.
-
-    A note, as in "TiDB (OSS)", is not part of a name.
-    """
-    times = Counter(names)
+def best_canonical(names: list[str], generic: frozenset[str] = frozenset()) -> str:
+    """The name that is used most. If several are, the one with the most capitalised words."""
+    times = Counter(_without_note(n, generic | _GENERIC_WORDS) for n in names)
 
     def score(n: str) -> tuple[int, bool, int, int, str]:
         proper = sum(1 for w in n.split() if w[:1].isupper())
         return (times[n], "(" not in n, proper, len(n), n)
     return max(times, key=score)
+
+
+def _without_note(name: str, generic: frozenset[str]) -> str:
+    """The name without a note that says nothing about the entity, as in "TiDB (OSS)"."""
+    note = _NOTE.search(name)
+    return name[: note.start()] if note and set(_name_words(note[1])) <= generic else name

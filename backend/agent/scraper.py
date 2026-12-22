@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
+from html import unescape
 from typing import TYPE_CHECKING, Optional
 from urllib import robotparser
 from urllib.parse import urlparse
@@ -272,7 +273,7 @@ def _extract_title(html: str) -> str:
     end = _TITLE_END.search(html, start) if start else None
     if end is None:
         return ""
-    return html[start : end.start()].strip().replace("\n", " ")[:200]
+    return " ".join(unescape(html[start : end.start()]).split())[:200]
 
 
 def _now_iso() -> str:

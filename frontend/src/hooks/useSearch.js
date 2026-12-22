@@ -129,7 +129,7 @@ export function useSearch() {
 
   const refine = useCallback(async ({ columns, columnDescriptions }) => {
     if (!state.query) return;
-    dispatch({ type: 'STATUS', payload: { stage: 'refining', message: 'Re-extracting with new schema...', progress: 0.3 } });
+    dispatch({ type: 'STATUS', payload: { stage: 'extracting', message: 'Re-extracting with new schema...', progress: 0.3 } });
     try {
       const result = await refineSchema({
         query: state.query,

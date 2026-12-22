@@ -20,7 +20,7 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col">
       <header className="border-b border-white/5 px-6 py-4">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
+        <div className="max-w-7xl mx-auto flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
           <button onClick={reset} className="flex items-center gap-2 group">
             <span className="text-accent text-xl">◆</span>
             <span className="font-mono text-sm tracking-wide text-white/80 group-hover:text-white">
@@ -29,7 +29,9 @@ export default function App() {
           </button>
           {!isIdle && (
             <SearchBar
+              key={state.query}
               compact
+              initialValue={state.query}
               disabled={isSearching}
               onSubmit={startSearch}
             />

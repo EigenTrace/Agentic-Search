@@ -7,8 +7,8 @@ const EXAMPLES = [
   'open source database tools',
 ];
 
-export default function SearchBar({ onSubmit, disabled, compact }) {
-  const [value, setValue] = useState('');
+export default function SearchBar({ onSubmit, disabled, compact, initialValue = '' }) {
+  const [value, setValue] = useState(initialValue);
 
   const submit = (e) => {
     e?.preventDefault();
@@ -26,7 +26,7 @@ export default function SearchBar({ onSubmit, disabled, compact }) {
           maxLength={MAX_QUERY_CHARS}
           placeholder="Ask a topic query..."
           disabled={disabled}
-          className="flex-1 bg-bg-panel border border-white/10 rounded-md px-4 py-2 text-sm font-sans focus:outline-none focus:border-accent/60 disabled:opacity-50"
+          className="flex-1 min-w-0 bg-bg-panel border border-white/10 rounded-md px-4 py-2 text-sm font-sans focus:outline-none focus:border-accent/60 disabled:opacity-50"
         />
         <button
           type="submit"

@@ -58,7 +58,7 @@ Every search costs AI tokens and search calls, and anyone who can open the page 
 1. **Planner** — Given `"AI startups in healthcare"`, the LLM infers `entity_type=company` and a schema (`name`, `founded`, `funding`, `focus_area`, ...) plus 4–6 diverse search queries.
 2. **Searcher** — Issues queries against Brave Search (paced to respect the free-tier 1 req/sec), normalizes URLs, deduplicates, and enforces domain diversity (≤2 results/domain).
 3. **Scraper** — `httpx` + `trafilatura` extracts main content. If content is thin (<200 chars) and `playwright` is available, it retries with a headless browser. Error pages and robot checks do not count as read. Honors `robots.txt`. Negative results are cached so broken URLs aren't retried. Pages, redirects and scripts can only reach public websites, up to 5 MB and 20 seconds per page (`utils/safe_fetch.py`).
-4. **Extractor (Pass 1)** — Pages are split into chunks of up to 4,000 characters, between lines. Up to 50 chunks, taken from all pages in turn, are sent to Claude with the inferred schema. The model returns every entity it sees + the **exact quote** that supports each value. A quote that is not on the page is dropped. Chunks are processed concurrently (semaphore=10).
+4. **Extractor (Pass 1)** — Pages are split into chunks of up to 4,000 characters, between lines. Up to 50 chunks, taken from all pages in turn, are sent to Claude with the inferred schema. If two pages are nearly the same, only the first is read, so a copied article counts once. The model returns every entity it sees + the **exact quote** that supports each value. A quote that is not on the page is dropped, and so is a number that stands in the entry of another entity in a list. Chunks are processed concurrently (semaphore=10).
 5. **Merger (Pass 2)** — Name matching (`utils/dedup.py`) collapses `"Tempus AI"`, `"Tempus"`, `"Tempus, Inc."` or `"Cassandra"` and `"Apache Cassandra"` into one row, but keeps `"MySQL"` and `"Percona Server for MySQL"` apart. Per-column values that agree are grouped (`utils/evidence.py`); conflicts are surfaced rather than silently dropped.
 6. **Gap Filler** — Scans the merged table for empty cells in high-value rows, generates focused queries like `"Tempus AI" funding raised`, runs a mini search/scrape/extract loop, and merges in the new evidence. Pages that never mention the entity are skipped. Gap-filled cells are tagged `UNVERIFIED` unless two websites agree.
 7. **Follow-ups** — One final LLM call proposes related queries from the entity list.
@@ -113,18 +113,27 @@ SSE is one-way (server → client) which is exactly what we need — there are n
 
 - **JS-heavy SPAs**: Even Playwright can't extract from sites that aggressively lazy-load behind paywalls or scroll triggers.
 - **Brave costs**: $5 per 1,000 searches after a $5 monthly credit (December 2026). One run makes 5–12 searches; the cache amortizes repeated queries.
-- **A real quote can still be the wrong one**: The app checks that a quote is on the page and contains the value, not that it is about the right entity.
+- **A real quote can still be the wrong one**: The app checks that a quote is on the page and contains the value. Only for numbers in a list does it also check that the quote is about the right entity.
+- **Long searches are cut**: One search reads at most 50 chunks. When the pages are longer than that, the end of the longest ones is not read.
 - **Entity resolution edge cases**: One thing can appear in two rows if websites spell it very differently. Short or ambiguous names (e.g., `"Apple"` the company vs. `"apple"` the fruit) can collide. The schema's `entity_type` field reduces but doesn't eliminate this.
 - **LLM non-determinism**: Re-running the same query may produce slightly different schemas/values. The current models do not accept `temperature=0`.
 - **No freshness guarantee**: Results are as fresh as the search index; for time-sensitive data, the user should add a year token to the query.
-- **Gap-filling cost**: Each gap query costs ~$0.01–0.02 in LLM + 1 Brave call. Capped at 6 per run; tune `MAX_GAP_SEARCHES` if you need more.
+- **Gap-filling cost**: Each gap query makes 1 Brave call and at most a few small AI calls. Capped at 6 per run; tune `MAX_GAP_SEARCHES` if you need more.
 - **No persistent results store**: Search results aren't persisted across pages; refreshing the browser starts over.
 
 ## Cost & latency (measured)
 
-Numbers from `backend/eval/benchmark.py` (cold cache, Sonnet 4.5 for planner/follow-ups, Haiku 4.5 for extraction). Raw JSONs are checked in under [`backend/eval_results/`](backend/eval_results/).
+One live search with the current version on December 22, 2026 (cold cache, Sonnet 5.6 for planner/follow-ups, Haiku 5.5 for extraction):
 
-> These numbers and files are from May 2026. Since then, Sonnet 4.5 was switched off and the matching and confidence rules were corrected. Run the benchmark again to update them.
+| Query | Entities | Facts | High | Med | Low | Unverif | Cost | Latency | LLM calls | Pages |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| open source database tools | 212 | 1,071 | 86 | 465 | 480 | 40 | $0.105 | 115s | 70 | 32 |
+
+Its 12 Brave searches add $0.06. Of 20 facts picked at random from those rated high or medium, 19 were fully proven by their quotes.
+
+### Results from May 2026
+
+These come from `backend/eval/benchmark.py`, run with the first version of the app (cold cache, Sonnet 4.5 for planner/follow-ups, Haiku 4.5 for extraction). Raw JSONs are checked in under [`backend/eval_results/`](backend/eval_results/). Since then, Sonnet 4.5 was switched off and the matching and confidence rules were corrected.
 
 | Query | Type | Entities | Fill rate | High | Med | Low | Unverif | Cost | Latency | LLM calls | Pages |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -134,9 +143,9 @@ Numbers from `backend/eval/benchmark.py` (cold cache, Sonnet 4.5 for planner/fol
 
 **Average: ~30 entities · 53% fill rate · $0.094 · 72s · 36 LLM calls.** Warm-cache re-runs drop to ~$0.04 and ~15s because scrape (24h TTL) and search (1h TTL) are reused.
 
-### Observation: HIGH confidence is rare
+### Why the May results rest on two pages
 
-The HIGH confidence bucket requires ≥2 distinct domains agreeing on the exact value. With 15 URLs spread across ≤2-per-domain diversity, most cells end up with a single source → MEDIUM. This is a *retrieval* limitation, not an extraction one: the same fact rarely appears verbatim across the 8–10 distinct domains we sample. Lifting the per-domain cap would inflate HIGH counts but reduce coverage diversity — the current tradeoff favors breadth.
+In each of the three results, two pages supply more than 90% of the quotes, although 26 to 31 pages were scraped. Only the first 20 chunks were sent to Claude, and the first long pages used them up. This also made HIGH confidence rare, because it needs two websites that agree. Chunks now come from all pages in turn: in the December search, the quotes come from 19 pages, and the two busiest supply 44%.
 
 ## Setup
 

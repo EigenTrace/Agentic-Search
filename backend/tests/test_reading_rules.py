@@ -9,12 +9,13 @@ import config
 import utils.llm
 from agent.extractor import _complete_entries, extract_from_chunks, merge_extractions
 from agent.pipeline import run_pipeline_sync
+from agent.scraper import _extract_title
 from models.schema import Confidence, InferredSchema, RawExtraction
 from tests.ai_service import AIService
 from tests.conftest import NOW, make_page
 from tests.test_every_page_is_read import PAGES, no_pause, web  # noqa: F401 (fixture)
 from utils.chunker import choose_chunks, chunk_text
-from utils.dedup import best_canonical, same_entity
+from utils.dedup import best_canonical, list_words, same_entity
 from utils.evidence import Listing, agree, covers, fits_column, states
 from utils.llm import CostTracker
 
@@ -52,13 +53,13 @@ def article(first: int, last: int) -> str:
 
 def test_an_article_on_two_websites_is_read_once():
     pages = [
-        make_page("https://short.example/", article(0, 60)),
         make_page("https://first.example/", "By Kim\n" + article(0, 200)),
         make_page("https://copy.example/", article(0, 200) + "\nFirst seen on first.example"),
+        make_page("https://official.example/", article(0, 60)),  # quoted in full by the others
         make_page("https://other.example/", article(150, 400)),
     ]
     read = {c.source_url for c in choose_chunks(pages)}
-    assert read == {"https://copy.example/", "https://other.example/"}
+    assert read == {p.url for p in pages} - {"https://copy.example/"}
 
 
 @pytest.mark.parametrize("content", [
@@ -337,11 +338,32 @@ def test_an_exact_value_wins_over_a_vague_one():
     assert row.cells["license"].value == "GPL-2.0"
 
 
-@pytest.mark.parametrize("a, b, same", [
-    ("TiDB", "TiDB (OSS)", True),
-    ("YugabyteDB (OSS)", "Yugabyte", True),
-    ("QuestDB", "Quest Software", False),
+@pytest.mark.parametrize("a, b, shown", [
+    ("TiDB", "TiDB (OSS)", "TiDB"),
+    ("YugabyteDB (OSS)", "Yugabyte", "YugabyteDB"),
+    ("Neon (open source)", "Neon (open source)", "Neon"),
+    ("Mercury (planet)", "Mercury (planet)", "Mercury (planet)"),
+    ("QuestDB", "Quest Software", None),
 ])
-def test_short_and_long_names_of_a_database(a, b, same):
-    assert same_entity(a, b) is same
-    assert not same or best_canonical([a, b]) == min(a, b, key=lambda n: "(" in n)
+def test_short_and_long_names_of_a_database(a, b, shown):
+    generic = list_words("open source database tools")
+    assert same_entity(a, b, generic) is (shown is not None)
+    assert shown is None or best_canonical([a, b], generic) == shown
+
+
+@pytest.mark.parametrize("text, confidence", [
+    ({"a": "mycli", "b": "mycli and pgcli"}, Confidence.HIGH),
+    ({"a": "mycli"}, Confidence.MEDIUM),
+    ({"a": "a client for MySQL"}, Confidence.UNVERIFIED),
+])
+async def test_a_name_is_rated_by_the_websites_that_say_it(monkeypatch, text, confidence):
+    answer = [{"entity_name": "mycli", "attributes": {"license": "BSD"}, "evidence": {}}]
+    monkeypatch.setattr(utils.llm, "_client", AIService(lambda _: json.dumps(answer)).client())
+    schema = InferredSchema(entity_type="tool", columns=["name", "license"])
+    chunks = [c for k, t in text.items() for c in chunk_text(make_page(f"https://{k}.example/", t))]
+    [row] = merge_extractions(await extract_from_chunks(chunks, schema, CostTracker()), schema)
+    assert row.cells["name"].confidence is confidence
+
+
+def test_a_page_title_is_shown_as_a_browser_shows_it():
+    assert _extract_title("<title>\n Tools &amp; tips\n  for SQL </title>") == "Tools & tips for SQL"
