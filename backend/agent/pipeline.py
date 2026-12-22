@@ -12,7 +12,7 @@ from agent.gap_filler import fill_gaps
 from agent.planner import plan_search
 from agent.scraper import scrape_urls
 from agent.searcher import search_brave
-from config import MAX_CHUNKS_PER_RUN, MAX_QUERY_CHARS, MIN_CHUNK_LENGTH
+from config import MAX_QUERY_CHARS
 from models.schema import (
     EntityRow,
     InferredSchema,
@@ -22,7 +22,7 @@ from models.schema import (
 )
 from prompts.templates import FOLLOWUP_PROMPT
 from utils.cache import CacheDB
-from utils.chunker import chunk_text
+from utils.chunker import choose_chunks
 from utils.llm import CostTracker, LimitReached, ServiceFailed, call_llm, parse_json_loose
 
 logger = logging.getLogger(__name__)
@@ -71,13 +71,7 @@ async def run_pipeline(
         })
 
         yield _sse("status", {"stage": "extracting", "message": "Analyzing content with LLM...", "progress": 0.55})
-        chunks = []
-        for p in pages:
-            chunks.extend(chunk_text(p))
-        # Drop very short chunks (likely nav/footer) and cap total to control cost.
-        chunks = [c for c in chunks if len(c.text) >= MIN_CHUNK_LENGTH]
-        if len(chunks) > MAX_CHUNKS_PER_RUN:
-            chunks = chunks[:MAX_CHUNKS_PER_RUN]
+        chunks = choose_chunks(pages)
         logger.info("Extracting from %d chunks across %d pages", len(chunks), len(pages))
         raw = await extract_from_chunks(chunks, plan.schema, cost)
         logger.info("Pass 1 produced %d raw extractions", len(raw))
@@ -131,13 +125,7 @@ async def run_pipeline_sync(
     plan = await plan_search(query, cost)
     hits = await search_brave(plan.expanded_queries, cost, cache)
     pages = await scrape_urls([h.url for h in hits], cost, cache)
-    chunks: list = []
-    for p in pages:
-        chunks.extend(chunk_text(p))
-    chunks = [c for c in chunks if len(c.text) >= MIN_CHUNK_LENGTH]
-    if len(chunks) > MAX_CHUNKS_PER_RUN:
-        chunks = chunks[:MAX_CHUNKS_PER_RUN]
-    raw = await extract_from_chunks(chunks, plan.schema, cost)
+    raw = await extract_from_chunks(choose_chunks(pages), plan.schema, cost)
     entities = merge_extractions(raw, plan.schema, query)
     entities = await fill_gaps(entities, plan.schema, cost, cache)
     followups = await _generate_followups(query, plan.schema, entities, cost)
@@ -171,13 +159,7 @@ async def refine_with_schema(
     plan_queries = await _quick_expand(query, schema, cost)
     hits = await search_brave(plan_queries, cost, cache)
     pages = await scrape_urls([h.url for h in hits], cost, cache)
-    chunks: list = []
-    for p in pages:
-        chunks.extend(chunk_text(p))
-    chunks = [c for c in chunks if len(c.text) >= MIN_CHUNK_LENGTH]
-    if len(chunks) > MAX_CHUNKS_PER_RUN:
-        chunks = chunks[:MAX_CHUNKS_PER_RUN]
-    raw = await extract_from_chunks(chunks, schema, cost)
+    raw = await extract_from_chunks(choose_chunks(pages), schema, cost)
     entities = merge_extractions(raw, schema, query)
     entities = await fill_gaps(entities, schema, cost, cache)
     followups = await _generate_followups(query, schema, entities, cost)

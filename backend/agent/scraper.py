@@ -20,7 +20,7 @@ from utils.llm import CostTracker
 from utils.safe_fetch import fetch, safe_client
 
 if TYPE_CHECKING:
-    from playwright.async_api import Route
+    from playwright.async_api import Page, Response, Route
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +166,13 @@ async def _fetch_with_playwright(url: str, client: httpx.AsyncClient) -> Optiona
             await ctx.route("**/*", lambda route: _answer(route, client))
             try:
                 page = await ctx.new_page()
+                statuses: list[int] = []  # of the pages it opened, the last one is still open
+                page.on("response", lambda r: _note_status(r, page, statuses))
                 await page.goto(url, wait_until="networkidle", timeout=20000)
+                if not statuses or statuses[-1] >= 400:
+                    # An error page, or a page that asks whether the visitor is a robot
+                    logger.info("browser got HTTP %s for %s", statuses, url)
+                    return None
                 html = await page.content()
                 title = await page.title()
             finally:
@@ -193,6 +199,11 @@ async def _fetch_with_playwright(url: str, client: httpx.AsyncClient) -> Optiona
         method="playwright",
         content_length=len(extracted),
     )
+
+
+def _note_status(response: Response, page: Page, statuses: list[int]) -> None:
+    if response.request.is_navigation_request() and response.frame == page.main_frame:
+        statuses.append(response.status)
 
 
 async def _answer(route: Route, client: httpx.AsyncClient) -> None:

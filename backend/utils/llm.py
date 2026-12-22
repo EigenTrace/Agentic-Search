@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 # Per-model pricing (USD per 1M tokens). Keys are model-id prefixes; first match wins.
 # Falls back to config defaults if no prefix matches.
 MODEL_PRICING: dict[str, tuple[float, float]] = {
+    "claude-haiku-5":   (0.1, 0.5),  # for prompts of up to 100,000 tokens
     "claude-haiku-4":   (1.0, 5.0),
     "claude-sonnet-4":  (3.0, 15.0),
     "claude-sonnet-5":  (2.0, 10.0),
@@ -158,6 +159,10 @@ async def call_llm(
         cost.record_llm(chosen_model, usage.input_tokens, usage.output_tokens)
     if resp.stop_reason == "refusal":
         raise ServiceFailed(AI_DECLINED)
+    if resp.stop_reason == "max_tokens":
+        logger.warning(
+            "An answer of model %s was cut off at %d tokens", chosen_model, kwargs["max_tokens"]
+        )
     text_parts = []
     for block in resp.content:
         if getattr(block, "type", None) == "text":

@@ -99,8 +99,11 @@ def attacker(internal, monkeypatch):
     });"""
     app_text = '"' + "Text that a script put on the page. " * 20 + '"'
 
+    robot_check = f"<html><body><p>{'Please confirm that you are human. ' * 20}</p></body></html>"
+
     site = Site({
         "/article": (200, HTML, ARTICLE.encode()),
+        "/robot-check": (403, HTML, robot_check.encode()),
         "/app/": (200, HTML, app_page.encode()),
         "/app/app.js": (200, {"Content-Type": "text/javascript"}, app_script.encode()),
         "/app/text.json": (200, {"Content-Type": "application/json"}, app_text.encode()),

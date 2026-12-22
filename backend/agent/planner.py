@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 async def plan_search(query: str, cost: CostTracker) -> SearchPlan:
     """Generate a structured search plan: schema + expanded queries."""
-    prompt = PLANNER_PROMPT.format(query=query.strip())
+    prompt = PLANNER_PROMPT.format(query=query.strip(), year=datetime.utcnow().year)
 
     last_err: Exception | None = None
     for attempt in range(2):

@@ -11,7 +11,7 @@ PLANNER_PROMPT = """You are a search planning agent. Given a user's topic query,
    - Include a mix of: identifiers (name, website), categorical (type, category), quantitative (price, rating, funding), descriptive (short description).
 3. Generate 4-6 DIVERSE search queries that will surface different relevant results.
    - Vary the phrasing and angle (lists, comparisons, reviews, news).
-   - Include at least one query targeting recent results (use the current year).
+   - Include at least one query targeting recent results (use the current year, {year}).
    - Include at least one query targeting a curated list or ranking.
 
 User query: "{query}"

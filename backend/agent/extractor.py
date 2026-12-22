@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
-from config import EXTRACT_CHUNK_CHAR_LIMIT, EXTRACT_CONCURRENCY, EXTRACTOR_MODEL
+from config import EXTRACT_CONCURRENCY, EXTRACT_MAX_TOKENS, EXTRACTOR_MODEL
 from models.schema import (
     CellValue,
     Confidence,
@@ -18,7 +19,7 @@ from prompts.templates import EXTRACTION_PROMPT
 from utils.confidence import overall_confidence, score_cell, site_of
 from utils.dedup import best_canonical, group_names, list_words, mentions, normalize_name
 from utils.evidence import agree, quote_found
-from utils.llm import CostTracker, LimitReached, ServiceFailed, call_llm, parse_json_loose
+from utils.llm import CostTracker, LimitReached, ServiceFailed, call_llm
 
 logger = logging.getLogger(__name__)
 
@@ -62,23 +63,45 @@ async def _extract_one_chunk(
             entity_type=schema.entity_type,
             columns_with_descriptions=cols_with_desc,
             url=chunk.source_url,
-            chunk_text=chunk.text[:EXTRACT_CHUNK_CHAR_LIMIT],
+            chunk_text=chunk.text,
         )
         for attempt in range(2):
             try:
-                raw = await call_llm(prompt, cost=cost, max_tokens=1200, model=EXTRACTOR_MODEL)
-                parsed = parse_json_loose(raw)
-                if not isinstance(parsed, list):
-                    raise ValueError("Expected JSON array")
-                return _coerce_extractions(parsed, chunk, schema)
+                raw = await call_llm(
+                    prompt, cost=cost, max_tokens=EXTRACT_MAX_TOKENS, model=EXTRACTOR_MODEL
+                )
+                return _coerce_extractions(_complete_entries(raw), chunk, schema)
             except ServiceFailed:
                 raise
             except Exception as e:  # noqa: BLE001
-                logger.info(
-                    "extract retry chunk %s#%d attempt %d: %s",
+                logger.warning(
+                    "Could not use the AI's answer about %s#%d, attempt %d: %s",
                     chunk.source_url, chunk.chunk_index, attempt + 1, e,
                 )
         return []
+
+
+def _complete_entries(answer: str) -> list[dict]:
+    """The entries in the AI's list, without any that is broken or cut off.
+
+    A long list can end in the middle of an entry, when the answer reaches its limit.
+    """
+    decoder = json.JSONDecoder()
+    entries: list[dict] = []
+    at = answer.find("{")
+    while at != -1:
+        try:
+            entry, end = decoder.raw_decode(answer, at)
+        except json.JSONDecodeError:
+            entry, end = {}, at + 1
+        if isinstance(entry.get("attributes"), dict):
+            entries.append(entry)
+        else:
+            end = at + 1  # look for entries inside it
+        at = answer.find("{", end)
+    if not entries and ("{" in answer or "[" not in answer):
+        raise ValueError(f"no entry in {answer[:200]!r}")
+    return entries
 
 
 def _coerce_extractions(

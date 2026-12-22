@@ -15,11 +15,12 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_SEARCH_API_KEY = os.environ.get("BRAVE_SEARCH_API_KEY", "")
 
 # Two-model setup: Sonnet for the high-leverage planning/synthesis steps,
-# Haiku for the high-volume per-chunk extraction.
+# Haiku for the high-volume per-chunk extraction. Haiku 5.5 costs a tenth of Haiku 4.5,
+# which is what makes it possible to read every page.
 # Old models are switched off, with about two months' notice. The dates are on
 # https://platform.claude.com/docs/en/about-claude/model-deprecations
-LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5-6")                      # planner, followups
-EXTRACTOR_MODEL = os.environ.get("EXTRACTOR_MODEL", "claude-haiku-4-5-20251001")  # per-chunk extract, gap fill
+LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5-6")            # planner, followups
+EXTRACTOR_MODEL = os.environ.get("EXTRACTOR_MODEL", "claude-haiku-5-5")  # per-chunk extract, gap fill
 
 # Pricing per 1M tokens (USD). Cost tracker assumes the dominant cost path
 # is extraction (Haiku). Slight under/over-estimate is fine for the dashboard.
@@ -30,14 +31,14 @@ PRICE_OUTPUT_PER_MTOK = float(os.environ.get("PRICE_OUTPUT_PER_MTOK", "5.0"))
 MAX_RESULTS_PER_QUERY = 8
 MAX_TOTAL_URLS = 15
 SCRAPE_CONCURRENCY = 5
-EXTRACT_CONCURRENCY = 5
+EXTRACT_CONCURRENCY = 10
 MAX_PLANNED_SEARCHES = 6
 MAX_GAP_SEARCHES = 6
-MAX_CHUNKS_PER_RUN = 20
+MAX_CHUNKS_PER_RUN = 50
 MIN_CHUNK_LENGTH = 300
-CHUNK_SIZE = 1500
+CHUNK_SIZE = 4000
 CHUNK_OVERLAP = 200
-EXTRACT_CHUNK_CHAR_LIMIT = 4000
+EXTRACT_MAX_TOKENS = 3000
 
 # Spending limits. Anyone who can open the app can start a run, and every run costs AI
 # tokens and search calls. These decide the most that visitors can spend.
