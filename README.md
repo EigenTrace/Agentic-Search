@@ -28,11 +28,12 @@ Every search costs AI tokens and search calls, and anyone who can open the page 
 |---|---|---|
 | `VISITOR_RUNS_PER_HOUR` | 5 | Searches and column edits by one visitor (one IPv4 address or one IPv6 /64 network) |
 | `DAILY_BUDGET_USD` | 2.00 | AI cost of all visitors together, per day (UTC) |
-| `DAILY_SEARCH_CALLS` | 200 | Brave searches of all visitors together, per day (UTC) |
+| `DAILY_SEARCH_CALLS` | 200 | Brave searches of all visitors together, per day (UTC). At $5 per 1,000 searches, 200 cost $1 |
 | `RUN_BUDGET_USD` | 0.50 | AI cost of one search. A normal one costs about $0.10 |
 | `MAX_ACTIVE_RUNS` | 3 | Searches running at the same time |
 | `ALLOWED_ORIGINS` | localhost | Other websites that may call the API from a browser. Not needed when the page and the API share one address, as in the Docker setup |
 
+- AI providers switch old models off, with about two months' notice ([dates](https://platform.claude.com/docs/en/about-claude/model-deprecations)). When that happens, visitors see a message and the log names the model. Set newer ones with `LLM_MODEL` and `EXTRACTOR_MODEL`.
 - The budget is computed from the prices in `backend/utils/llm.py`. If you change the models, add their prices there.
 - The day's total is kept in `data/spending.db`, so a restart does not reset it.
 - `docker-compose.yml` keeps port 8000 private to the machine and trusts the visitor address that nginx reports. If you put another proxy in front, make nginx use that proxy's visitor address. Otherwise all visitors count as one.
@@ -103,7 +104,7 @@ First-pass extraction realistically only fills 40–60% of cells. The agent loop
 The cache hit rate during iteration (refining schemas, re-running benchmarks) is what makes the dev loop tolerable. SQLite is portable, zero-config, async-compatible (`aiosqlite`), and adequate for this scale. Anything more would be premature.
 
 ### Why Brave Search
-Free tier covers the demo budget (2k queries/month). Clean JSON. Reliable. No scraping-TOS gray area. The searcher is small enough that swapping in SerpAPI or Tavily is a 50-line change.
+The monthly credit covers about 1,000 searches, enough for a demo. Clean JSON. Reliable. No scraping-TOS gray area. The searcher is small enough that swapping in SerpAPI or Tavily is a 50-line change.
 
 ### Why Server-Sent Events (not WebSockets)
 SSE is one-way (server → client) which is exactly what we need — there are no client→server messages mid-pipeline. SSE is simpler, debuggable with `curl -N`, and survives behind most proxies.
@@ -111,10 +112,10 @@ SSE is one-way (server → client) which is exactly what we need — there are n
 ## Known limitations
 
 - **JS-heavy SPAs**: Even Playwright can't extract from sites that aggressively lazy-load behind paywalls or scroll triggers.
-- **Brave free-tier rate limits**: 1 req/sec, 2k queries/month. The searcher paces requests; the cache amortizes repeated queries.
+- **Brave costs**: $5 per 1,000 searches after a $5 monthly credit (December 2026). One run makes 5–12 searches; the cache amortizes repeated queries.
 - **A real quote can still be the wrong one**: The app checks that a quote is on the page, not that it proves the value.
 - **Entity resolution edge cases**: One thing can appear in two rows if websites spell it very differently. Short or ambiguous names (e.g., `"Apple"` the company vs. `"apple"` the fruit) can collide. The schema's `entity_type` field reduces but doesn't eliminate this.
-- **LLM non-determinism**: Re-running the same query may produce slightly different schemas/values. Set `temperature=0` everywhere but Claude's sampling is still stochastic.
+- **LLM non-determinism**: Re-running the same query may produce slightly different schemas/values. The extraction model runs at `temperature=0`, but its answers can still vary. Newer models do not accept that setting.
 - **No freshness guarantee**: Results are as fresh as the search index; for time-sensitive data, the user should add a year token to the query.
 - **Gap-filling cost**: Each gap query costs ~$0.01–0.02 in LLM + 1 Brave call. Capped at 6 per run; tune `MAX_GAP_SEARCHES` if you need more.
 - **No persistent results store**: Search results aren't persisted across pages; refreshing the browser starts over.
@@ -123,7 +124,7 @@ SSE is one-way (server → client) which is exactly what we need — there are n
 
 Numbers from `backend/eval/benchmark.py` (cold cache, Sonnet 4.5 for planner/follow-ups, Haiku 4.5 for extraction). Raw JSONs are checked in under [`backend/eval_results/`](backend/eval_results/).
 
-> These numbers and files are from before the matching and confidence rules were corrected. Run the benchmark again to update them.
+> These numbers and files are from May 2026. Since then, Sonnet 4.5 was switched off and the matching and confidence rules were corrected. Run the benchmark again to update them.
 
 | Query | Type | Entities | Fill rate | High | Med | Low | Unverif | Cost | Latency | LLM calls | Pages |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

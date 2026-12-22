@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from anthropic import AsyncAnthropic
+from anthropic import APIConnectionError, APIStatusError, AsyncAnthropic
 
 from config import (
     ANTHROPIC_API_KEY,
@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 MODEL_PRICING: dict[str, tuple[float, float]] = {
     "claude-haiku-4":   (1.0, 5.0),
     "claude-sonnet-4":  (3.0, 15.0),
+    "claude-sonnet-5":  (2.0, 10.0),
     "claude-opus-4":    (15.0, 75.0),
 }
 
@@ -43,6 +44,15 @@ class LimitReached(Exception):
     def __init__(self, message: str, retry_after: int = 3600) -> None:
         super().__init__(message)
         self.retry_after = retry_after  # seconds
+
+
+class ServiceFailed(Exception):
+    """The AI model or the web search did not work. The message is written for the visitor."""
+
+
+AI_NOT_SET_UP = "This site's AI service is not set up correctly. Please tell the site owner."
+AI_NOT_WORKING = "The AI service is not working right now. Please try again later."
+AI_DECLINED = "The AI service declined this question. Please try a different one."
 
 
 @dataclass
@@ -93,9 +103,25 @@ def get_client() -> AsyncAnthropic:
     global _client
     if _client is None:
         if not ANTHROPIC_API_KEY:
-            raise RuntimeError("ANTHROPIC_API_KEY is not set")
+            logger.error("ANTHROPIC_API_KEY is not set")
+            raise ServiceFailed(AI_NOT_SET_UP)
         _client = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
     return _client
+
+
+# Room for a newer model to think before it writes its answer
+THINKING_TOKENS = 4000
+
+
+def _model_options(model: str, max_tokens: int) -> dict[str, Any]:
+    if model.startswith("claude-haiku-4"):
+        return {"max_tokens": max_tokens, "temperature": 0.0}
+    # Newer models refuse `temperature`. They always think first, which counts toward
+    # max_tokens, so ask for little thinking and leave room for it.
+    return {
+        "max_tokens": max_tokens + THINKING_TOKENS,
+        "extra_body": {"output_config": {"effort": "low"}},
+    }
 
 
 async def call_llm(
@@ -103,7 +129,6 @@ async def call_llm(
     *,
     cost: CostTracker,
     max_tokens: int = 2000,
-    temperature: float = 0.0,
     system: str | None = None,
     model: str | None = None,
 ) -> str:
@@ -112,29 +137,45 @@ async def call_llm(
     chosen_model = model or LLM_MODEL
     kwargs: dict[str, Any] = {
         "model": chosen_model,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
         "messages": [{"role": "user", "content": prompt}],
+        **_model_options(chosen_model, max_tokens),
     }
     if system:
         kwargs["system"] = system
-    held = cost.hold(chosen_model, prompt + (system or ""), max_tokens)
+    held = cost.hold(chosen_model, prompt + (system or ""), kwargs["max_tokens"])
     try:
         resp = await client.messages.create(**kwargs)
     except asyncio.CancelledError:
         # The visitor left. The provider may still charge for this call.
         cost.accumulated_cost += held
         raise
+    except (APIStatusError, APIConnectionError) as e:
+        raise _service_failure(chosen_model, e) from e
     finally:
         cost.held_usd -= held
     usage = getattr(resp, "usage", None)
     if usage is not None:
         cost.record_llm(chosen_model, usage.input_tokens, usage.output_tokens)
+    if resp.stop_reason == "refusal":
+        raise ServiceFailed(AI_DECLINED)
     text_parts = []
     for block in resp.content:
         if getattr(block, "type", None) == "text":
             text_parts.append(block.text)
     return "".join(text_parts).strip()
+
+
+def _service_failure(model: str, error: Exception) -> ServiceFailed:
+    # The library has already tried again where that could help.
+    status = getattr(error, "status_code", None)
+    if status in (400, 401, 403, 404):
+        logger.error(
+            "The AI service refused a request for model %s. Check ANTHROPIC_API_KEY, LLM_MODEL "
+            "and EXTRACTOR_MODEL, and whether the model still exists. %s", model, error,
+        )
+        return ServiceFailed(AI_NOT_SET_UP)
+    logger.warning("The AI service failed: %s", error)
+    return ServiceFailed(AI_NOT_WORKING)
 
 
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)

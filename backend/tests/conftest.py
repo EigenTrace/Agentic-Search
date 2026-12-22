@@ -41,6 +41,7 @@ class FakeAI:
                 input_tokens=len(prompt) // 4, output_tokens=len(text) // 4
             ),
             content=[SimpleNamespace(type="text", text=text)],
+            stop_reason="end_turn",
         )
 
     @property

@@ -15,8 +15,10 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_SEARCH_API_KEY = os.environ.get("BRAVE_SEARCH_API_KEY", "")
 
 # Two-model setup: Sonnet for the high-leverage planning/synthesis steps,
-# Haiku for the high-volume per-chunk extraction (3-5x cheaper).
-LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-4-5-20250929")            # planner, followups
+# Haiku for the high-volume per-chunk extraction.
+# Old models are switched off, with about two months' notice. The dates are on
+# https://platform.claude.com/docs/en/about-claude/model-deprecations
+LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5-6")                      # planner, followups
 EXTRACTOR_MODEL = os.environ.get("EXTRACTOR_MODEL", "claude-haiku-4-5-20251001")  # per-chunk extract, gap fill
 
 # Pricing per 1M tokens (USD). Cost tracker assumes the dominant cost path

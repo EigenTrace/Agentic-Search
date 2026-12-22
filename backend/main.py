@@ -16,7 +16,7 @@ from config import ALLOWED_ORIGINS, MAX_QUERY_CHARS
 from models.schema import InferredSchema, RefineRequest
 from utils.cache import CacheDB
 from utils.limits import SpendingGuard, refuse_other_websites, visitor_of
-from utils.llm import LimitReached
+from utils.llm import LimitReached, ServiceFailed
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -53,6 +53,11 @@ async def limit_reached(_: Request, exc: LimitReached) -> JSONResponse:
     return JSONResponse(
         {"detail": str(exc)}, status_code=429, headers={"Retry-After": str(exc.retry_after)}
     )
+
+
+@app.exception_handler(ServiceFailed)
+async def service_failed(_: Request, exc: ServiceFailed) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=503)
 
 
 @app.get("/api/health")

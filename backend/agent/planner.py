@@ -16,7 +16,7 @@ from prompts.templates import (
     DEFAULT_FALLBACK_SCHEMA_COLUMNS,
     PLANNER_PROMPT,
 )
-from utils.llm import CostTracker, call_llm, parse_json_loose
+from utils.llm import CostTracker, LimitReached, ServiceFailed, call_llm, parse_json_loose
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,8 @@ async def plan_search(query: str, cost: CostTracker) -> SearchPlan:
                 expanded_queries=expanded,
                 schema=schema,
             )
+        except (LimitReached, ServiceFailed):
+            raise
         except Exception as e:  # noqa: BLE001
             logger.warning("Planner attempt %d failed: %s", attempt + 1, e)
             last_err = e

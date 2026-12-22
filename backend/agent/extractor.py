@@ -18,7 +18,7 @@ from prompts.templates import EXTRACTION_PROMPT
 from utils.confidence import overall_confidence, score_cell, site_of
 from utils.dedup import best_canonical, group_names, list_words, mentions, normalize_name
 from utils.evidence import agree, quote_found
-from utils.llm import CostTracker, LimitReached, call_llm, parse_json_loose
+from utils.llm import CostTracker, LimitReached, ServiceFailed, call_llm, parse_json_loose
 
 logger = logging.getLogger(__name__)
 
@@ -33,13 +33,17 @@ async def extract_from_chunks(
         return []
     sem = asyncio.Semaphore(EXTRACT_CONCURRENCY)
     tasks = [_extract_one_chunk(c, schema, cost, sem) for c in chunks]
-    results = await asyncio.gather(*tasks, return_exceptions=False)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
     if cost.limit_reached:
         # Some pages were never read. An incomplete table would look like a complete one.
         raise LimitReached("This search was stopped because it reached its cost limit.")
+    failures = [r for r in results if isinstance(r, BaseException)]
+    if len(failures) * 2 > len(results):
+        raise failures[0]
     flat: list[RawExtraction] = []
     for batch in results:
-        flat.extend(batch)
+        if not isinstance(batch, BaseException):
+            flat.extend(batch)
     return flat
 
 
@@ -67,6 +71,8 @@ async def _extract_one_chunk(
                 if not isinstance(parsed, list):
                     raise ValueError("Expected JSON array")
                 return _coerce_extractions(parsed, chunk, schema)
+            except ServiceFailed:
+                raise
             except Exception as e:  # noqa: BLE001
                 logger.info(
                     "extract retry chunk %s#%d attempt %d: %s",

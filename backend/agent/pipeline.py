@@ -23,7 +23,7 @@ from models.schema import (
 from prompts.templates import FOLLOWUP_PROMPT
 from utils.cache import CacheDB
 from utils.chunker import chunk_text
-from utils.llm import CostTracker, call_llm, parse_json_loose
+from utils.llm import CostTracker, LimitReached, ServiceFailed, call_llm, parse_json_loose
 
 logger = logging.getLogger(__name__)
 
@@ -115,9 +115,11 @@ async def run_pipeline(
         )
         yield _sse("result", result.model_dump())
 
-    except Exception as e:  # noqa: BLE001
-        logger.exception("Pipeline failed")
+    except (LimitReached, ServiceFailed) as e:
         yield _sse("error", {"message": str(e)})
+    except Exception:  # noqa: BLE001
+        logger.exception("Pipeline failed")
+        yield _sse("error", {"message": "Something went wrong. Please try again."})
 
 
 async def run_pipeline_sync(
