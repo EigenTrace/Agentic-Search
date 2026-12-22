@@ -54,6 +54,15 @@ async def test_a_declined_question_is_explained(service):
         await ask(config.LLM_MODEL)
 
 
+@pytest.mark.parametrize("status, message", [
+    (401, "not set up"), (402, "not set up"), (429, "try again later"), (529, "try again later"),
+])
+async def test_failed_ai_requests_say_what_to_do(service, status, message):
+    service.failing_status = status
+    with pytest.raises(ServiceFailed, match=message):
+        await ask(config.LLM_MODEL)
+
+
 async def test_a_missing_key_is_reported(monkeypatch):
     monkeypatch.setattr(utils.llm, "_client", None)
     monkeypatch.setattr(utils.llm, "ANTHROPIC_API_KEY", "")

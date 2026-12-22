@@ -36,7 +36,7 @@ Every search costs AI tokens and search calls, and anyone who can open the page 
 - AI providers switch old models off, with about two months' notice ([dates](https://platform.claude.com/docs/en/about-claude/model-deprecations)). When that happens, visitors see a message and the log names the model. Set newer ones with `LLM_MODEL` and `EXTRACTOR_MODEL`.
 - The budget is computed from the prices in `backend/utils/llm.py`. If you change the models, add their prices there.
 - The day's total is kept in `data/spending.db`, so a restart does not reset it.
-- `docker-compose.yml` keeps port 8000 private to the machine and trusts the visitor address that nginx reports. If you put another proxy in front, make nginx use that proxy's visitor address. Otherwise all visitors count as one.
+- `docker-compose.yml` lets only the machine itself open the app. To let others in, put a proxy with HTTPS in front of port 3000, and make nginx use the visitor address from that proxy. Otherwise all visitors count as one.
 
 ## How it works
 

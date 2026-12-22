@@ -168,10 +168,11 @@ async def call_llm(
 def _service_failure(model: str, error: Exception) -> ServiceFailed:
     # The library has already tried again where that could help.
     status = getattr(error, "status_code", None)
-    if status in (400, 401, 403, 404):
+    if status in (400, 401, 402, 403, 404):
         logger.error(
-            "The AI service refused a request for model %s. Check ANTHROPIC_API_KEY, LLM_MODEL "
-            "and EXTRACTOR_MODEL, and whether the model still exists. %s", model, error,
+            "The AI service refused a request for model %s. Check ANTHROPIC_API_KEY, the credit "
+            "of its account, LLM_MODEL and EXTRACTOR_MODEL, and whether the model still exists. "
+            "%s", model, error,
         )
         return ServiceFailed(AI_NOT_SET_UP)
     logger.warning("The AI service failed: %s", error)

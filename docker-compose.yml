@@ -16,7 +16,8 @@ services:
   frontend:
     build: ./frontend
     ports:
-      - "3000:80"
+      # Only this machine can open the page. The README says how to let others in.
+      - "127.0.0.1:3000:80"
     depends_on:
       - backend
     restart: unless-stopped
