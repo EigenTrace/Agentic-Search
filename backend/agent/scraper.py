@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 from datetime import datetime, timezone
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from urllib import robotparser
 from urllib.parse import urlparse
 
@@ -15,10 +17,16 @@ from config import SCRAPE_CONCURRENCY, USER_AGENT
 from models.schema import ScrapedPage
 from utils.cache import CacheDB
 from utils.llm import CostTracker
+from utils.safe_fetch import fetch, safe_client
+
+if TYPE_CHECKING:
+    from playwright.async_api import Route
 
 logger = logging.getLogger(__name__)
 
 THIN_CONTENT_THRESHOLD = 200
+BROWSER_SECONDS = 40.0
+NO_NETWORK = "http://127.0.0.1:9"  # nothing listens here
 
 
 async def scrape_urls(
@@ -32,10 +40,8 @@ async def scrape_urls(
     semaphore = asyncio.Semaphore(SCRAPE_CONCURRENCY)
     robots_cache: dict[str, robotparser.RobotFileParser | None] = {}
 
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(15.0, connect=10.0),
-        follow_redirects=True,
-        headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+    async with safe_client(
+        headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
     ) as client:
         tasks = [
             _scrape_one(
@@ -86,7 +92,7 @@ async def _scrape_one(
     async with semaphore:
         page = await _fetch_with_httpx(url, client)
         if (page is None or len(page.content) < THIN_CONTENT_THRESHOLD) and use_playwright_fallback:
-            pw_page = await _fetch_with_playwright(url)
+            pw_page = await _fetch_with_playwright(url, client)
             if pw_page is not None and len(pw_page.content) >= THIN_CONTENT_THRESHOLD:
                 page = pw_page
 
@@ -109,7 +115,7 @@ async def _scrape_one(
 
 async def _fetch_with_httpx(url: str, client: httpx.AsyncClient) -> Optional[ScrapedPage]:
     try:
-        resp = await client.get(url)
+        resp = await fetch(client, url)
     except Exception as e:  # noqa: BLE001
         logger.info("httpx fetch failed %s: %s", url, e)
         return None
@@ -141,22 +147,30 @@ async def _fetch_with_httpx(url: str, client: httpx.AsyncClient) -> Optional[Scr
     )
 
 
-async def _fetch_with_playwright(url: str) -> Optional[ScrapedPage]:
+async def _fetch_with_playwright(url: str, client: httpx.AsyncClient) -> Optional[ScrapedPage]:
     try:
         from playwright.async_api import async_playwright
     except ImportError:
         logger.info("Playwright not installed; skipping JS fallback for %s", url)
         return None
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
+        async with asyncio.timeout(BROWSER_SECONDS), async_playwright() as p:
+            # Scripts can open any address, so the browser gets no network of its own.
+            # _answer fetches what it asks for, and everything else goes to a dead proxy.
+            browser = await p.chromium.launch(
+                headless=True,
+                proxy={"server": NO_NETWORK, "bypass": "<-loopback>"},
+                args=["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+            )
+            ctx = await browser.new_context(user_agent=USER_AGENT, service_workers="block")
+            await ctx.route("**/*", lambda route: _answer(route, client))
             try:
-                ctx = await browser.new_context(user_agent=USER_AGENT)
                 page = await ctx.new_page()
                 await page.goto(url, wait_until="networkidle", timeout=20000)
                 html = await page.content()
                 title = await page.title()
             finally:
+                await ctx.unroute_all(behavior="ignoreErrors")
                 await browser.close()
     except Exception as e:  # noqa: BLE001
         logger.info("Playwright failed %s: %s", url, e)
@@ -181,6 +195,35 @@ async def _fetch_with_playwright(url: str) -> Optional[ScrapedPage]:
     )
 
 
+async def _answer(route: Route, client: httpx.AsyncClient) -> None:
+    """Answer one request of the browser with a page from the checked client."""
+    request = route.request
+    if request.resource_type in ("image", "media", "font"):
+        await route.abort()  # not needed to read the text
+        return
+    try:
+        resp = await fetch(
+            client,
+            request.url,
+            method=request.method,
+            headers=request.headers,
+            body=request.post_data_buffer,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.info("browser request failed %s: %s", request.url, e)
+        await route.abort()
+        return
+    if request.is_navigation_request() and resp.url != httpx.URL(request.url):
+        # After a redirect, let the browser open the new address itself. Otherwise the page's
+        # relative links would start from the old one.
+        target = json.dumps(str(resp.url)).replace("<", "\\u003c")
+        await route.fulfill(
+            content_type="text/html", body=f"<script>location.replace({target})</script>"
+        )
+        return
+    await route.fulfill(status=resp.status_code, headers=dict(resp.headers), body=resp.content)
+
+
 async def _robots_allows(
     url: str,
     client: httpx.AsyncClient,
@@ -191,7 +234,7 @@ async def _robots_allows(
     if base not in cache:
         rp = robotparser.RobotFileParser()
         try:
-            resp = await client.get(f"{base}/robots.txt", timeout=8.0)
+            resp = await fetch(client, f"{base}/robots.txt", seconds=8.0)
             if resp.status_code < 400 and resp.text:
                 rp.parse(resp.text.splitlines())
             else:
@@ -208,18 +251,18 @@ async def _robots_allows(
         return True
 
 
-_TITLE_RE = None
+_TITLE_START = re.compile(r"<title", re.IGNORECASE)
+_TITLE_END = re.compile(r"</title>", re.IGNORECASE)
 
 
 def _extract_title(html: str) -> str:
-    global _TITLE_RE
-    if _TITLE_RE is None:
-        import re
-        _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
-    m = _TITLE_RE.search(html or "")
-    if not m:
+    # Three plain searches. One pattern for all of it can take minutes on a hostile page.
+    tag = _TITLE_START.search(html)
+    start = html.find(">", tag.end()) + 1 if tag else 0
+    end = _TITLE_END.search(html, start) if start else None
+    if end is None:
         return ""
-    return m.group(1).strip().replace("\n", " ")[:200]
+    return html[start : end.start()].strip().replace("\n", " ")[:200]
 
 
 def _now_iso() -> str:
