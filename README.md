@@ -20,6 +20,23 @@ docker compose up --build
 
 That's it. The first cold start builds the Playwright image (~1 min). Try one of the example chips on the landing page.
 
+## Before you put it online
+
+Every search costs AI tokens and search calls, and anyone who can open the page can start one. These limits decide the most that visitors can spend. Set them in `.env`:
+
+| Setting | Default | What it limits |
+|---|---|---|
+| `VISITOR_RUNS_PER_HOUR` | 5 | Searches and column edits by one visitor (one IPv4 address or one IPv6 /64 network) |
+| `DAILY_BUDGET_USD` | 2.00 | AI cost of all visitors together, per day (UTC) |
+| `DAILY_SEARCH_CALLS` | 200 | Brave searches of all visitors together, per day (UTC) |
+| `RUN_BUDGET_USD` | 0.50 | AI cost of one search. A normal one costs about $0.10 |
+| `MAX_ACTIVE_RUNS` | 3 | Searches running at the same time |
+| `ALLOWED_ORIGINS` | localhost | Other websites that may call the API from a browser. Not needed when the page and the API share one address, as in the Docker setup |
+
+- The budget is computed from the prices in `backend/utils/llm.py`. If you change the models, add their prices there.
+- The day's total is kept in `data/spending.db`, so a restart does not reset it.
+- `docker-compose.yml` keeps port 8000 private to the machine and trusts the visitor address that nginx reports. If you put another proxy in front, make nginx use that proxy's visitor address. Otherwise all visitors count as one.
+
 ## How it works
 
 ```
@@ -39,10 +56,10 @@ That's it. The first cold start builds the Playwright image (~1 min). Try one of
 
 1. **Planner** — Given `"AI startups in healthcare"`, the LLM infers `entity_type=company` and a schema (`name`, `founded`, `funding`, `focus_area`, ...) plus 4–6 diverse search queries.
 2. **Searcher** — Issues queries against Brave Search (paced to respect the free-tier 1 req/sec), normalizes URLs, deduplicates, and enforces domain diversity (≤2 results/domain).
-3. **Scraper** — `httpx` + `trafilatura` extracts main content. If content is thin (<200 chars) and `playwright` is available, it retries with a headless browser. Honors `robots.txt`. Negative results are cached so broken URLs aren't retried.
-4. **Extractor (Pass 1)** — Each chunk is sent to Claude with the inferred schema. The model returns every entity it sees + the **exact quote** that supports each value. Chunks are processed concurrently (semaphore=5).
-5. **Merger (Pass 2)** — Fuzzy entity resolution (`thefuzz.token_sort_ratio > 85`, suffix-stripped) collapses `"Tempus AI"`, `"Tempus"`, `"Tempus, Inc."` into one row. Per-column values are bucketed; conflicts are surfaced rather than silently dropped.
-6. **Gap Filler** — Scans the merged table for empty cells in high-value rows, generates focused queries like `"Tempus AI" funding raised`, runs a mini search/scrape/extract loop, and merges in the new evidence. Gap-filled cells are tagged `UNVERIFIED` unless two sources agree.
+3. **Scraper** — `httpx` + `trafilatura` extracts main content. If content is thin (<200 chars) and `playwright` is available, it retries with a headless browser. Honors `robots.txt`. Negative results are cached so broken URLs aren't retried. Pages, redirects and scripts can only reach public websites, up to 5 MB and 20 seconds per page (`utils/safe_fetch.py`).
+4. **Extractor (Pass 1)** — Each chunk is sent to Claude with the inferred schema. The model returns every entity it sees + the **exact quote** that supports each value. A quote that is not on the page is dropped. Chunks are processed concurrently (semaphore=5).
+5. **Merger (Pass 2)** — Name matching (`utils/dedup.py`) collapses `"Tempus AI"`, `"Tempus"`, `"Tempus, Inc."` into one row, but keeps `"MySQL"` and `"Percona Server for MySQL"` apart. Per-column values that agree are grouped (`utils/evidence.py`); conflicts are surfaced rather than silently dropped.
+6. **Gap Filler** — Scans the merged table for empty cells in high-value rows, generates focused queries like `"Tempus AI" funding raised`, runs a mini search/scrape/extract loop, and merges in the new evidence. Pages that never mention the entity are skipped. Gap-filled cells are tagged `UNVERIFIED` unless two websites agree.
 7. **Follow-ups** — One final LLM call proposes related queries from the entity list.
 
 Every result is streamed to the UI via SSE: status events for each stage, a partial result when initial extraction finishes, and the final result with cost + follow-ups.
@@ -55,7 +72,7 @@ Every result is streamed to the UI via SSE: status events for each stage, a part
 | **Multi-hop gap filling** | After the initial table, the agent identifies empty cells and runs new searches to fill them. |
 | **Cell-level source attribution** | Every cell stores a list of `SourceReference`s with the exact quote snippet. Click any cell to inspect. |
 | **Conflict detection** | When sources disagree, both values are kept — the winner is the most-supported, the rest are surfaced in the source panel. |
-| **Confidence scoring** | Four levels: HIGH (≥2 distinct domains agree), MEDIUM (1 specific source), LOW (1 vague), UNVERIFIED (gap-filled / inferred). |
+| **Confidence scoring** | Four levels: HIGH (≥2 websites agree), MEDIUM (1 specific source), LOW (1 vague), UNVERIFIED (no quote was found on the page, or gap-filled from 1 website). |
 | **Streaming UI** | Server-Sent Events stream status, partial results, and final results — the user sees the table appear progressively. |
 | **JS fallback scraping** | `trafilatura` first; on thin content, `playwright` renders the page. |
 | **SQLite cache** | Scrape results (24h TTL) and search results (1h TTL) are persisted. Negative results cached too. |
@@ -71,14 +88,16 @@ Single-pass extraction either misses entities split across pages or produces dup
 - Merging is deterministic, debuggable, and free.
 - Conflicts can be detected and preserved rather than hidden by stochastic LLM tiebreaking.
 
-### Why fuzzy entity resolution (not LLM resolution)
-The same company appears as `Tempus`, `Tempus AI`, `Tempus, Inc.`, `Tempus Labs`. Asking the LLM to resolve them across the full result set is expensive and non-deterministic. Suffix stripping + `token_sort_ratio ≥ 85` covers the vast majority of cases at zero LLM cost.
+### Why rule-based entity resolution (not LLM resolution)
+The same company appears as `Tempus`, `Tempus AI`, `Tempus, Inc.`, `Tempus Labs`. Asking the LLM to resolve them across the full result set is expensive and non-deterministic. The rules in `utils/dedup.py` cost nothing: two names match if they have the same words, if one only adds words that describe any entry (`AI`, `Labs`, or words from the question such as `pizza`), or if one long word is misspelled.
+
+When in doubt, the rules keep names apart. A row that appears twice is easy to spot. Two things mixed into one row are not.
 
 ### Why cell-level confidence
 Not all cells are equal. A company name found on three sites is more reliable than a funding number found in one blog post that might be out of date. Surfacing confidence as a colored dot lets the user prioritize verification. This directly mirrors nugget-based evaluation: each cell is its own atomic claim.
 
 ### Why a gap-filling loop
-First-pass extraction realistically only fills 40–60% of cells. The agent loop closes the gap autonomously without asking the user to issue more searches. Capping the loop at 10 targeted queries keeps cost bounded.
+First-pass extraction realistically only fills 40–60% of cells. The agent loop closes the gap autonomously without asking the user to issue more searches. Capping the loop at 6 targeted queries keeps cost bounded.
 
 ### Why SQLite
 The cache hit rate during iteration (refining schemas, re-running benchmarks) is what makes the dev loop tolerable. SQLite is portable, zero-config, async-compatible (`aiosqlite`), and adequate for this scale. Anything more would be premature.
@@ -93,15 +112,18 @@ SSE is one-way (server → client) which is exactly what we need — there are n
 
 - **JS-heavy SPAs**: Even Playwright can't extract from sites that aggressively lazy-load behind paywalls or scroll triggers.
 - **Brave free-tier rate limits**: 1 req/sec, 2k queries/month. The searcher paces requests; the cache amortizes repeated queries.
-- **Entity resolution edge cases**: Short or ambiguous names (e.g., `"Apple"` the company vs. `"apple"` the fruit) can collide. The schema's `entity_type` field reduces but doesn't eliminate this.
+- **A real quote can still be the wrong one**: The app checks that a quote is on the page, not that it proves the value.
+- **Entity resolution edge cases**: One thing can appear in two rows if websites spell it very differently. Short or ambiguous names (e.g., `"Apple"` the company vs. `"apple"` the fruit) can collide. The schema's `entity_type` field reduces but doesn't eliminate this.
 - **LLM non-determinism**: Re-running the same query may produce slightly different schemas/values. Set `temperature=0` everywhere but Claude's sampling is still stochastic.
 - **No freshness guarantee**: Results are as fresh as the search index; for time-sensitive data, the user should add a year token to the query.
-- **Gap-filling cost**: Each gap query costs ~$0.01–0.02 in LLM + 1 Brave call. Capped at 10 per run; tune `MAX_GAP_SEARCHES` if you need more.
+- **Gap-filling cost**: Each gap query costs ~$0.01–0.02 in LLM + 1 Brave call. Capped at 6 per run; tune `MAX_GAP_SEARCHES` if you need more.
 - **No persistent results store**: Search results aren't persisted across pages; refreshing the browser starts over.
 
 ## Cost & latency (measured)
 
 Numbers from `backend/eval/benchmark.py` (cold cache, Sonnet 4.5 for planner/follow-ups, Haiku 4.5 for extraction). Raw JSONs are checked in under [`backend/eval_results/`](backend/eval_results/).
+
+> These numbers and files are from before the matching and confidence rules were corrected. Run the benchmark again to update them.
 
 | Query | Type | Entities | Fill rate | High | Med | Low | Unverif | Cost | Latency | LLM calls | Pages |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -153,6 +175,17 @@ python -m eval.benchmark --limit 3
 # results land in ../eval_results/
 ```
 
+### Run the tests
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+python -m playwright install chromium
+python -m pytest
+```
+
+The tests need no API keys and call no outside service.
+
 ## API reference
 
 | Method | Path | Body / Params | Returns |
@@ -161,6 +194,8 @@ python -m eval.benchmark --limit 3
 | `GET` | `/api/search/sync?q=...` | — | Full JSON result |
 | `POST` | `/api/search/refine` | `{ query, columns, column_descriptions?, entity_type? }` | Full JSON result (reuses cached scrapes) |
 | `GET` | `/api/health` | — | `{ "status": "ok" }` |
+
+`q` and `query` can be up to 200 characters, and a table can have up to 10 columns. When a limit is reached, `/api/search` sends an `error` event, and the other two answer `429` with a `Retry-After` header.
 
 Example:
 
@@ -193,8 +228,12 @@ agentic-search/
 │   │   ├── cache.py               # SQLite cache (scrape + search)
 │   │   ├── chunker.py             # Paragraph-aware chunking
 │   │   ├── confidence.py          # Per-cell confidence scoring
-│   │   ├── dedup.py               # Fuzzy entity clustering
-│   │   └── llm.py                 # Anthropic client + cost tracker + JSON parser
+│   │   ├── dedup.py               # Which names mean the same thing
+│   │   ├── evidence.py            # Is a quote on its page? Do two values agree?
+│   │   ├── limits.py              # Who may start a search, and the daily budget
+│   │   ├── llm.py                 # Anthropic client + cost tracker + JSON parser
+│   │   └── safe_fetch.py          # Fetches pages from public websites only
+│   ├── tests/
 │   └── eval/
 │       ├── benchmark.py
 │       └── test_queries.json
