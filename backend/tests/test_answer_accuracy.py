@@ -85,6 +85,8 @@ def test_similar_names_stay_separate(a, b):
     ("Luigi's", "Luigis"),
     ("Sensi.AI", "Sensi AI"),
     ("H2", "H2 Database"),
+    ("DBeaver", "DBeaver Community"),
+    ("Cassandra", "Apache Cassandra"),
 ])
 def test_two_spellings_of_one_name_still_share_a_row(a, b):
     rows = table(
@@ -195,7 +197,7 @@ async def test_two_different_answers_do_not_count_as_agreement(monkeypatch):
 
 
 async def test_one_page_read_twice_is_still_one_source(monkeypatch):
-    text = "Contact: visit rippl.example for details. " * 80  # long enough for two chunks
+    text = "Contact: visit rippl.example for details. " * 200  # long enough for two chunks
     cell = await fill_website(
         monkeypatch,
         pages=[make_page("https://directory.example/rippl", text)],
@@ -251,3 +253,29 @@ def test_a_quote_that_is_not_on_the_page_does_not_support_a_fact():
     [row] = merge_extractions(raw, schema)
     assert row.cells["database_type"].confidence is Confidence.UNVERIFIED
     assert row.cells["license"].confidence is not Confidence.UNVERIFIED
+
+
+@pytest.mark.parametrize("column, value, quote", [
+    ("tool_type", "SQL database", "SQL"),
+    ("website", "GitHub", "The source code is on GitHub"),
+])
+def test_a_real_quote_that_proves_nothing_does_not_support_a_fact(column, value, quote):
+    """Both are from the first real search, where they were medium confidence."""
+    from agent.extractor import _coerce_extractions
+    from utils.chunker import chunk_text
+
+    schema = InferredSchema(entity_type="tool", columns=["name", "license", column])
+    page = make_page("https://one.example/", "MariaDB speaks SQL. The source code is on GitHub.")
+    [chunk] = chunk_text(page)
+    raw = _coerce_extractions(
+        [{
+            "entity_name": "MariaDB",
+            "attributes": {"name": "MariaDB", "license": "GPL", column: value},
+            "evidence": {"name": "MariaDB", column: quote},
+        }],
+        chunk,
+        schema,
+    )
+    [row] = merge_extractions(raw, schema)
+    if column in row.cells:
+        assert row.cells[column].confidence not in (Confidence.HIGH, Confidence.MEDIUM)

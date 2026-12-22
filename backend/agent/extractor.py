@@ -18,7 +18,7 @@ from models.schema import (
 from prompts.templates import EXTRACTION_PROMPT
 from utils.confidence import overall_confidence, score_cell, site_of
 from utils.dedup import best_canonical, group_names, list_words, mentions, normalize_name
-from utils.evidence import agree, quote_found
+from utils.evidence import agree, fits_column, quote_found, states
 from utils.llm import CostTracker, LimitReached, ServiceFailed, call_llm
 
 logger = logging.getLogger(__name__)
@@ -130,6 +130,8 @@ def _coerce_extractions(
             sval = str(v).strip()
             if not sval or sval.lower() in {"unknown", "n/a", "none", "null"}:
                 continue
+            if not fits_column(col, sval):
+                continue
             attrs[col] = sval
         for k, v in evidence_raw.items():
             if not isinstance(k, str):
@@ -218,9 +220,9 @@ def merge_column(
     column: str, cluster: list[RawExtraction], *, is_gap_fill: bool = False
 ) -> CellValue | None:
     """Merge what several pages say about one column, and rate how well it is supported."""
-    # Put values that agree into one group. Extractions with a real quote go first.
+    # Put values that agree into one group. The best proven ones go first.
     groups: list[list[RawExtraction]] = []
-    for ext in sorted(cluster, key=lambda e: not e.evidence.get(column)):
+    for ext in sorted(cluster, key=lambda e: -_proof(e, column)):
         value = _value(ext, column)
         if not value:
             continue
@@ -236,7 +238,8 @@ def merge_column(
     # Pick the group that most websites support; ties go to the most specific value.
     groups.sort(
         key=lambda g: (
-            len({site_of(e.source_url) for e in g if e.evidence.get(column)}),
+            len(_supporting_sites(g, column)),
+            _proof(g[0], column),
             len(_best_value(g, column)),
         ),
         reverse=True,
@@ -263,7 +266,11 @@ def merge_column(
     return CellValue(
         value=best_value,
         confidence=score_cell(
-            best_value, sources, conflicts or None, is_gap_fill=is_gap_fill
+            best_value,
+            supporting_sites=len(_supporting_sites(winner, column)),
+            quoted=_proof(winner[0], column) > 0,
+            conflicts=conflicts,
+            is_gap_fill=is_gap_fill,
         ),
         sources=sources,
         conflicts=conflicts or None,
@@ -274,10 +281,19 @@ def _value(ext: RawExtraction, column: str) -> str:
     return ext.attributes.get(column, "").strip()
 
 
+def _proof(ext: RawExtraction, column: str) -> int:
+    """2 if the quote gives the value, 1 if it is a real quote that only hints at it, else 0."""
+    quote = ext.evidence.get(column, "")
+    return 2 if states(quote, _value(ext, column)) else 1 if quote else 0
+
+
+def _supporting_sites(group: list[RawExtraction], column: str) -> set[str]:
+    return {site_of(e.source_url) for e in group if _proof(e, column) == 2}
+
+
 def _best_value(group: list[RawExtraction], column: str) -> str:
-    """The most detailed value that has a quote, or the most detailed one if none has."""
-    quoted = [e for e in group if e.evidence.get(column)]
-    return max((_value(e, column) for e in quoted or group), key=len)
+    """The most detailed of the best proven values."""
+    return max((_proof(e, column), len(_value(e, column)), _value(e, column)) for e in group)[2]
 
 
 def _collect_unique_sources(cluster: list[RawExtraction]) -> list[SourceReference]:

@@ -19,7 +19,7 @@ from utils.cache import CacheDB
 from utils.chunker import chunk_text
 from utils.confidence import overall_confidence
 from utils.dedup import list_words, mentions
-from utils.evidence import quote_found
+from utils.evidence import fits_column, quote_found
 from utils.llm import CostTracker, call_llm, parse_json_loose
 
 logger = logging.getLogger(__name__)
@@ -105,7 +105,7 @@ async def _ask_page(
             column_name=column,
             column_description=col_desc,
             url=chunk.source_url,
-            chunk_text=chunk.text[:5000],
+            chunk_text=chunk.text,
         )
         try:
             raw = await call_llm(prompt, cost=cost, max_tokens=400, model=EXTRACTOR_MODEL)
@@ -117,7 +117,7 @@ async def _ask_page(
             continue
         value = str(parsed.get("value") or "").strip()
         quote = str(parsed.get("evidence") or "").strip()
-        if value:
+        if value and fits_column(column, value):
             return RawExtraction(
                 entity_name=entity_name,
                 attributes={column: value},

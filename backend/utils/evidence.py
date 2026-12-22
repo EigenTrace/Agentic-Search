@@ -5,6 +5,7 @@ import re
 import unicodedata
 from decimal import Decimal
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 _CURRENCIES = {
     "$": "$", "us$": "$", "usd": "$", "dollar": "$", "dollars": "$",
@@ -27,6 +28,8 @@ _TOKEN = re.compile(
 _RATING_SCALE = re.compile(r"(?<=\d)\s*(?:/|out of)\s*(5|10|100)(?!\s*[/.\d])")
 _URL_START = re.compile(r"\bhttps?://(?:www\.)?|\bwww\.")
 _NOT = re.compile(r"n['’]t\b")
+_VERSION = re.compile(r"(?:\b|(?<=[a-z]{3}))v(?=\d)")  # "v2" and "GPLv2"
+_ZEROS = re.compile(r"\.0+$")
 
 # After one of these, the same words mean the opposite: "free" and "no longer free".
 _NEGATIONS = {"not", "no", "non", "never", "without", "former", "formerly", "previously"}
@@ -56,14 +59,39 @@ def quote_found(quote: str, page: str) -> bool:
     AI models shorten and tidy their quotes, so one word in five may differ, but every
     number must be there.
     """
-    said, written = _words(quote), _words(page)
+    said, (written, text) = _words(quote), _page_words(page)
     if not said:
         return False
+    if f" {' '.join(said)} " in text:
+        return True
     blocks = SequenceMatcher(None, said, written, autojunk=False).get_matching_blocks()
     # Single common words match almost any page, so count only runs of two or more.
     found = sum(b.size for b in blocks if b.size >= min(2, len(said)))
     numbers = {w for w in said if w[0].isdigit()}
     return found >= 0.8 * len(said) and numbers <= set(written)
+
+
+# Words that say nothing about a value
+_FILLER = {"an", "and", "at", "by", "for", "in", "is", "of", "on", "or", "the", "to", "with"}
+
+
+def states(quote: str, value: str) -> bool:
+    """True if the quote gives the value itself: every number and most of the words.
+
+    A real quote can still prove nothing, such as the single word "SQL" for "SQL database".
+    """
+    said, needed = set(_words(quote)), set(_words(value)) - _FILLER
+    numbers = {w for w in needed if w[0].isdigit()}
+    return bool(needed) and numbers <= said and len(needed & said) >= 0.65 * len(needed)
+
+
+_ADDRESS_COLUMN = re.compile(r"(?:^|[\W_])(?:web[\W_]?site|home[\W_]?page|url|link)s?(?:$|[\W_])")
+_ADDRESS = re.compile(r"[^\W_]\.[^\W\d_]{2,}")
+
+
+def fits_column(column: str, value: str) -> bool:
+    """False if a website is only a name: "GitHub" does not lead anywhere."""
+    return not _ADDRESS_COLUMN.search(column.lower()) or bool(_ADDRESS.search(value))
 
 
 def agree(a: str, b: str) -> bool:
@@ -86,16 +114,16 @@ def agree(a: str, b: str) -> bool:
     return _NEGATIONS.isdisjoint(set(nearby) - set(short))
 
 
-def _words(text: str) -> list[str]:
+def _split(text: str) -> tuple[str, ...]:
     """Split a text into words that compare equal when they mean the same.
 
-    "$212.5 million", "$212.5M" and "USD 212,500,000" all become ["$", "212500000"].
+    "$212.5 million", "$212.5M" and "USD 212,500,000" all become ("$", "212500000").
     """
     text = _PLACE.sub(lambda m: _PLACES[m[0]], text)
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text if not unicodedata.combining(ch)).lower()
     text = _NOT.sub(" not", _URL_START.sub(" ", text))
-    text = _RATING_SCALE.sub(r" outof\1", text)
+    text = _VERSION.sub(" ", _RATING_SCALE.sub(r" outof\1", text))
 
     words: list[str] = []
     for m in _TOKEN.finditer(text):
@@ -108,8 +136,18 @@ def _words(text: str) -> list[str]:
         number = m["number"].replace(",", "")
         if m["scale"]:
             number = f"{(Decimal(number) * _SCALES[m['scale']]).normalize():f}"
-        words.append(number)
-    return ["%" if w == "percent" else w for w in words]
+        words.append(_ZEROS.sub("", number))
+    return tuple("%" if w == "percent" else w for w in words)
+
+
+# Every quote and value is compared several times, and every page with many quotes.
+_words = lru_cache(maxsize=4096)(_split)
+
+
+@lru_cache(maxsize=16)
+def _page_words(page: str) -> tuple[tuple[str, ...], str]:
+    words = _split(page)
+    return words, f" {' '.join(words)} "
 
 
 def _singular(word: str) -> str:

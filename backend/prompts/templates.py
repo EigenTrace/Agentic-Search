@@ -40,8 +40,9 @@ Text (from {url}):
 Instructions:
 - Extract ALL entities of type "{entity_type}" mentioned in this text.
 - For each entity, extract values for as many columns as the text supports. Leave columns empty ("") if no information is found — do NOT fabricate.
-- For each extracted value, provide the exact quote snippet (max 150 chars) from the text that supports it.
+- For each extracted value, copy the exact words (max 150 chars) from the text that state it. They must include the value itself.
 - Be precise: extract specific values (e.g., "$4.2M Series A in 2023") not vague summaries ("well-funded").
+- A website is an address (e.g., "example.com"), not the name of a site ("GitHub").
 - Do not include "the company" or pronouns as entity_name — extract proper names only.
 
 Respond in this exact JSON format (no markdown, no backticks):

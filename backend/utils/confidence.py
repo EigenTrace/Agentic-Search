@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-from models.schema import Confidence, SourceReference
+from models.schema import Confidence
 
 _SPECIFIC_PATTERNS = [
     re.compile(r"\$\d"),                 # $ amount
@@ -17,28 +17,23 @@ _VAGUE_TOKENS = {"various", "many", "several", "popular", "well-known", "unknown
 
 def score_cell(
     value: str,
-    sources: list[SourceReference],
-    conflicts: list[str] | None,
     *,
+    supporting_sites: int,
+    quoted: bool,
+    conflicts: list[str],
     is_gap_fill: bool = False,
 ) -> Confidence:
-    if not value or not value.strip():
-        return Confidence.UNVERIFIED
+    """Rate one value.
+
+    `supporting_sites` counts the websites whose quote gives the value. `quoted` is also true
+    for a real quote that only hints at it.
+    """
     val = value.strip()
-
-    # A source without a quote was not found to say this, so it does not count.
-    sites = {site_of(s.url) for s in sources if s.quote_snippet}
-    multi_source = len(sites) >= 2
-    if not sites or (is_gap_fill and not multi_source):
+    if not val or not quoted or (is_gap_fill and supporting_sites < 2):
         return Confidence.UNVERIFIED
-
-    if multi_source and not conflicts:
-        return Confidence.HIGH
-
-    if conflicts:
-        return Confidence.MEDIUM if multi_source else Confidence.LOW
-
-    if _is_specific(val):
+    if supporting_sites >= 2:
+        return Confidence.MEDIUM if conflicts else Confidence.HIGH
+    if supporting_sites == 1 and not conflicts and _is_specific(val):
         return Confidence.MEDIUM
     return Confidence.LOW
 

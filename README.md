@@ -34,7 +34,7 @@ Every search costs AI tokens and search calls, and anyone who can open the page 
 | `ALLOWED_ORIGINS` | localhost | Other websites that may call the API from a browser. Not needed when the page and the API share one address, as in the Docker setup |
 
 - AI providers switch old models off, with about two months' notice ([dates](https://platform.claude.com/docs/en/about-claude/model-deprecations)). When that happens, visitors see a message and the log names the model. Set newer ones with `LLM_MODEL` and `EXTRACTOR_MODEL`.
-- The budget is computed from the prices in `backend/utils/llm.py`. If you change the models, add their prices there.
+- The budget is computed from the prices in `backend/utils/llm.py`. If you change the models, add their prices there. One search reads up to 50 chunks, so with a more expensive extraction model, lower `MAX_CHUNKS_PER_RUN` in `backend/config.py` or raise the budgets.
 - The day's total is kept in `data/spending.db`, so a restart does not reset it.
 - `docker-compose.yml` lets only the machine itself open the app. To let others in, put a proxy with HTTPS in front of port 3000, and make nginx use the visitor address from that proxy. Otherwise all visitors count as one.
 
@@ -57,9 +57,9 @@ Every search costs AI tokens and search calls, and anyone who can open the page 
 
 1. **Planner** — Given `"AI startups in healthcare"`, the LLM infers `entity_type=company` and a schema (`name`, `founded`, `funding`, `focus_area`, ...) plus 4–6 diverse search queries.
 2. **Searcher** — Issues queries against Brave Search (paced to respect the free-tier 1 req/sec), normalizes URLs, deduplicates, and enforces domain diversity (≤2 results/domain).
-3. **Scraper** — `httpx` + `trafilatura` extracts main content. If content is thin (<200 chars) and `playwright` is available, it retries with a headless browser. Honors `robots.txt`. Negative results are cached so broken URLs aren't retried. Pages, redirects and scripts can only reach public websites, up to 5 MB and 20 seconds per page (`utils/safe_fetch.py`).
-4. **Extractor (Pass 1)** — Each chunk is sent to Claude with the inferred schema. The model returns every entity it sees + the **exact quote** that supports each value. A quote that is not on the page is dropped. Chunks are processed concurrently (semaphore=5).
-5. **Merger (Pass 2)** — Name matching (`utils/dedup.py`) collapses `"Tempus AI"`, `"Tempus"`, `"Tempus, Inc."` into one row, but keeps `"MySQL"` and `"Percona Server for MySQL"` apart. Per-column values that agree are grouped (`utils/evidence.py`); conflicts are surfaced rather than silently dropped.
+3. **Scraper** — `httpx` + `trafilatura` extracts main content. If content is thin (<200 chars) and `playwright` is available, it retries with a headless browser. Error pages and robot checks do not count as read. Honors `robots.txt`. Negative results are cached so broken URLs aren't retried. Pages, redirects and scripts can only reach public websites, up to 5 MB and 20 seconds per page (`utils/safe_fetch.py`).
+4. **Extractor (Pass 1)** — Pages are split into chunks of up to 4,000 characters, between lines. Up to 50 chunks, taken from all pages in turn, are sent to Claude with the inferred schema. The model returns every entity it sees + the **exact quote** that supports each value. A quote that is not on the page is dropped. Chunks are processed concurrently (semaphore=10).
+5. **Merger (Pass 2)** — Name matching (`utils/dedup.py`) collapses `"Tempus AI"`, `"Tempus"`, `"Tempus, Inc."` or `"Cassandra"` and `"Apache Cassandra"` into one row, but keeps `"MySQL"` and `"Percona Server for MySQL"` apart. Per-column values that agree are grouped (`utils/evidence.py`); conflicts are surfaced rather than silently dropped.
 6. **Gap Filler** — Scans the merged table for empty cells in high-value rows, generates focused queries like `"Tempus AI" funding raised`, runs a mini search/scrape/extract loop, and merges in the new evidence. Pages that never mention the entity are skipped. Gap-filled cells are tagged `UNVERIFIED` unless two websites agree.
 7. **Follow-ups** — One final LLM call proposes related queries from the entity list.
 
@@ -73,7 +73,7 @@ Every result is streamed to the UI via SSE: status events for each stage, a part
 | **Multi-hop gap filling** | After the initial table, the agent identifies empty cells and runs new searches to fill them. |
 | **Cell-level source attribution** | Every cell stores a list of `SourceReference`s with the exact quote snippet. Click any cell to inspect. |
 | **Conflict detection** | When sources disagree, both values are kept — the winner is the most-supported, the rest are surfaced in the source panel. |
-| **Confidence scoring** | Four levels: HIGH (≥2 websites agree), MEDIUM (1 specific source), LOW (1 vague), UNVERIFIED (no quote was found on the page, or gap-filled from 1 website). |
+| **Confidence scoring** | Four levels: HIGH (≥2 websites agree), MEDIUM (1 specific source), LOW (1 vague source, or a quote that only hints at the value), UNVERIFIED (no quote was found on the page, or gap-filled from 1 website). |
 | **Streaming UI** | Server-Sent Events stream status, partial results, and final results — the user sees the table appear progressively. |
 | **JS fallback scraping** | `trafilatura` first; on thin content, `playwright` renders the page. |
 | **SQLite cache** | Scrape results (24h TTL) and search results (1h TTL) are persisted. Negative results cached too. |
@@ -90,7 +90,7 @@ Single-pass extraction either misses entities split across pages or produces dup
 - Conflicts can be detected and preserved rather than hidden by stochastic LLM tiebreaking.
 
 ### Why rule-based entity resolution (not LLM resolution)
-The same company appears as `Tempus`, `Tempus AI`, `Tempus, Inc.`, `Tempus Labs`. Asking the LLM to resolve them across the full result set is expensive and non-deterministic. The rules in `utils/dedup.py` cost nothing: two names match if they have the same words, if one only adds words that describe any entry (`AI`, `Labs`, or words from the question such as `pizza`), or if one long word is misspelled.
+The same company appears as `Tempus`, `Tempus AI`, `Tempus, Inc.`, `Tempus Labs`. Asking the LLM to resolve them across the full result set is expensive and non-deterministic. The rules in `utils/dedup.py` cost nothing: two names match if they have the same words, if one only adds words that describe any entry (`AI`, `Labs`, `Community`, or words from the question such as `pizza`), or if one long word is misspelled.
 
 When in doubt, the rules keep names apart. A row that appears twice is easy to spot. Two things mixed into one row are not.
 
@@ -113,9 +113,9 @@ SSE is one-way (server → client) which is exactly what we need — there are n
 
 - **JS-heavy SPAs**: Even Playwright can't extract from sites that aggressively lazy-load behind paywalls or scroll triggers.
 - **Brave costs**: $5 per 1,000 searches after a $5 monthly credit (December 2026). One run makes 5–12 searches; the cache amortizes repeated queries.
-- **A real quote can still be the wrong one**: The app checks that a quote is on the page, not that it proves the value.
+- **A real quote can still be the wrong one**: The app checks that a quote is on the page and contains the value, not that it is about the right entity.
 - **Entity resolution edge cases**: One thing can appear in two rows if websites spell it very differently. Short or ambiguous names (e.g., `"Apple"` the company vs. `"apple"` the fruit) can collide. The schema's `entity_type` field reduces but doesn't eliminate this.
-- **LLM non-determinism**: Re-running the same query may produce slightly different schemas/values. The extraction model runs at `temperature=0`, but its answers can still vary. Newer models do not accept that setting.
+- **LLM non-determinism**: Re-running the same query may produce slightly different schemas/values. The current models do not accept `temperature=0`.
 - **No freshness guarantee**: Results are as fresh as the search index; for time-sensitive data, the user should add a year token to the query.
 - **Gap-filling cost**: Each gap query costs ~$0.01–0.02 in LLM + 1 Brave call. Capped at 6 per run; tune `MAX_GAP_SEARCHES` if you need more.
 - **No persistent results store**: Search results aren't persisted across pages; refreshing the browser starts over.
@@ -227,7 +227,7 @@ agentic-search/
 │   ├── prompts/templates.py       # All LLM prompts
 │   ├── utils/
 │   │   ├── cache.py               # SQLite cache (scrape + search)
-│   │   ├── chunker.py             # Paragraph-aware chunking
+│   │   ├── chunker.py             # Splits pages, and takes chunks from all of them in turn
 │   │   ├── confidence.py          # Per-cell confidence scoring
 │   │   ├── dedup.py               # Which names mean the same thing
 │   │   ├── evidence.py            # Is a quote on its page? Do two values agree?

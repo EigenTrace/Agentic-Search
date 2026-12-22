@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
+from functools import lru_cache
 from typing import Iterable
 
 from thefuzz import fuzz
@@ -19,9 +20,11 @@ _SUFFIX_PATTERN = re.compile(
 _APOSTROPHES = re.compile(r"['’`]")
 _PUNCT_PATTERN = re.compile(r"[^\w\s]")
 
-# Words that do not tell two names apart: "Tempus" and "Tempus AI" are one company.
+# Words that do not tell two names apart: "Tempus" and "Tempus AI" are one company, and
+# "Cassandra" and "Apache Cassandra" are one database.
 _GENERIC_WORDS = frozenset(
-    "the ai app database db lab labs platform software tech technologies technology".split()
+    "the ai apache app community database db edition lab labs platform software tech "
+    "technologies technology".split()
 )
 # Common short names that no spelling rule connects to the full name
 _ALIASES = {"postgres": "postgresql", "mongo": "mongodb"}
@@ -33,6 +36,11 @@ def normalize_name(name: str) -> str:
     n = _SUFFIX_PATTERN.sub("", n)
     n = _PUNCT_PATTERN.sub(" ", _APOSTROPHES.sub("", n))
     return " ".join(_ALIASES.get(w, w) for w in n.split())
+
+
+@lru_cache(maxsize=4096)  # every name is compared with many others
+def _name_words(name: str) -> tuple[str, ...]:
+    return tuple(normalize_name(name).split())
 
 
 def list_words(*descriptions: str) -> frozenset[str]:
@@ -47,11 +55,13 @@ def list_words(*descriptions: str) -> frozenset[str]:
 
 def same_entity(a: str, b: str, generic: frozenset[str] = frozenset()) -> bool:
     """True if two names differ only in spelling or in words that describe any entry."""
-    words_a, words_b = normalize_name(a).split(), normalize_name(b).split()
+    words_a, words_b = _name_words(a), _name_words(b)
     if not words_a or not words_b:
         return False
     if "".join(words_a) == "".join(words_b):  # "Sensi.AI" and "SensiAI"
         return True
+    if len(words_a) + len(words_b) > 2 and set(words_a).isdisjoint(words_b):
+        return False  # most pairs end here, which keeps a long list fast
 
     generic = generic | _GENERIC_WORDS
     shared = Counter(words_a) & Counter(words_b)
@@ -95,8 +105,10 @@ def mentions(text: str, name: str, generic: frozenset[str] = frozenset()) -> boo
 
 
 def best_canonical(names: list[str]) -> str:
-    """Pick the most informative name: prefer ones with proper-case + longest."""
-    def score(n: str) -> tuple[int, int]:
+    """The name that is used most. If several are, the one with the most capitalised words."""
+    times = Counter(names)
+
+    def score(n: str) -> tuple[int, int, int, str]:
         proper = sum(1 for w in n.split() if w[:1].isupper())
-        return (proper, len(n))
-    return sorted(names, key=score, reverse=True)[0]
+        return (times[n], proper, len(n), n)
+    return max(times, key=score)
