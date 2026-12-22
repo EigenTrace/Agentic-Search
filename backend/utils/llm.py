@@ -1,8 +1,10 @@
 """Shared Anthropic client wrapper with cost tracking + robust JSON parsing."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,9 +37,20 @@ def _price_for(model: str) -> tuple[float, float]:
     return (PRICE_INPUT_PER_MTOK, PRICE_OUTPUT_PER_MTOK)
 
 
+class LimitReached(Exception):
+    """A paid run was refused or stopped. The message is written for the visitor."""
+
+    def __init__(self, message: str, retry_after: int = 3600) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after  # seconds
+
+
 @dataclass
 class CostTracker:
-    """Accumulates token usage / call counts so the UI can report cost."""
+    """Accumulates token usage / call counts so the UI can report cost.
+
+    With `max_usd`, it also refuses any AI call that could take the run over that amount.
+    """
 
     llm_calls: int = 0
     input_tokens: int = 0
@@ -45,6 +58,21 @@ class CostTracker:
     search_api_calls: int = 0
     pages_scraped: int = 0
     accumulated_cost: float = 0.0
+    max_usd: float = math.inf
+    held_usd: float = 0.0        # set aside for AI calls that are still running
+    limit_reached: bool = False  # an AI call was refused because of max_usd
+
+    def hold(self, model: str, prompt: str, max_tokens: int) -> float:
+        """Set aside the most that one AI call can cost, or refuse the call."""
+        price_in, price_out = _price_for(model)
+        # A token is at least one byte long, so this errs on the high side.
+        input_tokens = len(prompt.encode(errors="replace"))
+        worst_case = (input_tokens * price_in + max_tokens * price_out) / 1_000_000
+        if self.accumulated_cost + self.held_usd + worst_case > self.max_usd:
+            self.limit_reached = True
+            raise LimitReached("This search was stopped because it reached its cost limit.")
+        self.held_usd += worst_case
+        return worst_case
 
     def record_llm(self, model: str, input_t: int, output_t: int) -> None:
         self.llm_calls += 1
@@ -90,7 +118,15 @@ async def call_llm(
     }
     if system:
         kwargs["system"] = system
-    resp = await client.messages.create(**kwargs)
+    held = cost.hold(chosen_model, prompt + (system or ""), max_tokens)
+    try:
+        resp = await client.messages.create(**kwargs)
+    except asyncio.CancelledError:
+        # The visitor left. The provider may still charge for this call.
+        cost.accumulated_cost += held
+        raise
+    finally:
+        cost.held_usd -= held
     usage = getattr(resp, "usage", None)
     if usage is not None:
         cost.record_llm(chosen_model, usage.input_tokens, usage.output_tokens)

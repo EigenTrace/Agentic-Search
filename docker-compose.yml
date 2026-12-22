@@ -2,9 +2,13 @@ services:
   backend:
     build: ./backend
     ports:
-      - "8000:8000"
+      # Only this machine can reach the backend directly. Visitors go through the frontend,
+      # which tells the backend their address.
+      - "127.0.0.1:8000:8000"
     env_file:
       - .env
+    environment:
+      TRUST_PROXY_HEADERS: "1"
     volumes:
       - cache_data:/app/data
     restart: unless-stopped

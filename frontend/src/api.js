@@ -1,5 +1,11 @@
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
+// The server refuses anything longer. See backend/config.py.
+export const MAX_QUERY_CHARS = 200;
+export const MAX_COLUMNS = 10;
+export const MAX_COLUMN_CHARS = 60;
+export const MAX_DESCRIPTION_CHARS = 200;
+
 export function streamSearch(query, { onStatus, onSchema, onPartial, onResult, onError }) {
   const url = `${API_BASE}/api/search?q=${encodeURIComponent(query)}`;
   const eventSource = new EventSource(url);
@@ -48,6 +54,9 @@ export async function refineSchema({ query, columns, columnDescriptions, entityT
       entity_type: entityType,
     }),
   });
-  if (!resp.ok) throw new Error(`Refine failed: ${resp.status}`);
+  if (!resp.ok) {
+    const { detail } = await resp.json().catch(() => ({}));
+    throw new Error(typeof detail === 'string' ? detail : `Refine failed: ${resp.status}`);
+  }
   return resp.json();
 }

@@ -19,7 +19,7 @@ from models.schema import (
 from prompts.templates import EXTRACTION_PROMPT
 from utils.confidence import overall_confidence, score_cell
 from utils.dedup import best_canonical, normalize_name, same_entity
-from utils.llm import CostTracker, call_llm, parse_json_loose
+from utils.llm import CostTracker, LimitReached, call_llm, parse_json_loose
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,9 @@ async def extract_from_chunks(
     sem = asyncio.Semaphore(EXTRACT_CONCURRENCY)
     tasks = [_extract_one_chunk(c, schema, cost, sem) for c in chunks]
     results = await asyncio.gather(*tasks, return_exceptions=False)
+    if cost.limit_reached:
+        # Some pages were never read. An incomplete table would look like a complete one.
+        raise LimitReached("This search was stopped because it reached its cost limit.")
     flat: list[RawExtraction] = []
     for batch in results:
         flat.extend(batch)

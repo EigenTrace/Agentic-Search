@@ -2,9 +2,16 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Optional
+from typing import Annotated, Optional
 
 from pydantic import BaseModel, Field
+
+from config import (
+    MAX_COLUMN_CHARS,
+    MAX_COLUMNS,
+    MAX_DESCRIPTION_CHARS,
+    MAX_QUERY_CHARS,
+)
 
 
 class Confidence(str, Enum):
@@ -105,8 +112,13 @@ class RawExtraction(BaseModel):
     scraped_at: str
 
 
+# All of this text goes into every AI prompt of a run, so its size decides the cost.
+ColumnName = Annotated[str, Field(max_length=MAX_COLUMN_CHARS)]
+ColumnDescription = Annotated[str, Field(max_length=MAX_DESCRIPTION_CHARS)]
+
+
 class RefineRequest(BaseModel):
-    query: str
-    columns: list[str]
-    column_descriptions: dict[str, str] | None = None
-    entity_type: str | None = None
+    query: str = Field(max_length=MAX_QUERY_CHARS)
+    columns: list[ColumnName] = Field(max_length=MAX_COLUMNS)
+    column_descriptions: dict[str, ColumnDescription] | None = None
+    entity_type: str | None = Field(None, max_length=MAX_COLUMN_CHARS)

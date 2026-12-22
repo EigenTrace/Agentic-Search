@@ -12,7 +12,7 @@ from agent.gap_filler import fill_gaps
 from agent.planner import plan_search
 from agent.scraper import scrape_urls
 from agent.searcher import search_brave
-from config import MAX_CHUNKS_PER_RUN, MIN_CHUNK_LENGTH
+from config import MAX_CHUNKS_PER_RUN, MAX_QUERY_CHARS, MIN_CHUNK_LENGTH
 from models.schema import (
     EntityRow,
     InferredSchema,
@@ -33,10 +33,10 @@ def _sse(event: str, payload: dict) -> dict:
 
 
 async def run_pipeline(
-    query: str, cache: CacheDB
+    query: str, cache: CacheDB, cost: CostTracker | None = None
 ) -> AsyncGenerator[dict, None]:
     """Yield Server-Sent-Event dicts (event, data) through the full agent flow."""
-    cost = CostTracker()
+    cost = cost or CostTracker()
     started = time.perf_counter()
 
     try:
@@ -120,9 +120,11 @@ async def run_pipeline(
         yield _sse("error", {"message": str(e)})
 
 
-async def run_pipeline_sync(query: str, cache: CacheDB) -> SearchResult:
+async def run_pipeline_sync(
+    query: str, cache: CacheDB, cost: CostTracker | None = None
+) -> SearchResult:
     """Non-streaming version used by benchmarks and tests."""
-    cost = CostTracker()
+    cost = cost or CostTracker()
     started = time.perf_counter()
     plan = await plan_search(query, cost)
     hits = await search_brave(plan.expanded_queries, cost, cache)
@@ -159,9 +161,10 @@ async def refine_with_schema(
     query: str,
     schema: InferredSchema,
     cache: CacheDB,
+    cost: CostTracker | None = None,
 ) -> SearchResult:
     """Re-run extraction with a user-modified schema, reusing cached scrapes."""
-    cost = CostTracker()
+    cost = cost or CostTracker()
     started = time.perf_counter()
     plan_queries = await _quick_expand(query, schema, cost)
     hits = await search_brave(plan_queries, cost, cache)
@@ -224,7 +227,7 @@ async def _generate_followups(
         raw = await call_llm(prompt, cost=cost, max_tokens=400)
         parsed = parse_json_loose(raw)
         if isinstance(parsed, list):
-            return [str(x).strip() for x in parsed if str(x).strip()][:4]
+            return [str(x).strip()[:MAX_QUERY_CHARS] for x in parsed if str(x).strip()][:4]
     except Exception as e:  # noqa: BLE001
         logger.info("followup generation failed: %s", e)
     return []

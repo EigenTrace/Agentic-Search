@@ -4,6 +4,12 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 
+from config import (
+    MAX_COLUMN_CHARS,
+    MAX_COLUMNS,
+    MAX_DESCRIPTION_CHARS,
+    MAX_PLANNED_SEARCHES,
+)
 from models.schema import InferredSchema, SearchPlan
 from prompts.templates import (
     DEFAULT_FALLBACK_COLUMN_DESCRIPTIONS,
@@ -49,7 +55,12 @@ async def plan_search(query: str, cost: CostTracker) -> SearchPlan:
 
 def _build_schema(data: dict) -> InferredSchema:
     entity_type = (data.get("entity_type") or "entity").strip().lower() or "entity"
-    columns = [c.strip() for c in data.get("columns") or [] if isinstance(c, str) and c.strip()]
+    entity_type = entity_type[:MAX_COLUMN_CHARS]
+    columns = [
+        c.strip()[:MAX_COLUMN_CHARS]
+        for c in data.get("columns") or []
+        if isinstance(c, str) and c.strip()
+    ]
     if "name" not in columns:
         columns = ["name", *columns]
     # Dedup preserving order
@@ -61,9 +72,11 @@ def _build_schema(data: dict) -> InferredSchema:
             continue
         seen.add(key)
         deduped.append(c)
-    columns = deduped[:10]
+    columns = deduped[:MAX_COLUMNS]
     descriptions_raw = data.get("column_descriptions") or {}
-    descriptions = {c: str(descriptions_raw.get(c, "")).strip() for c in columns}
+    descriptions = {
+        c: str(descriptions_raw.get(c, "")).strip()[:MAX_DESCRIPTION_CHARS] for c in columns
+    }
     if not descriptions["name"]:
         descriptions["name"] = "Proper name of the entity"
     return InferredSchema(
@@ -86,7 +99,7 @@ def _normalise_queries(queries: list, original: str) -> list[str]:
         cleaned.append(q)
     if not cleaned:
         cleaned = _default_expansions(original)
-    return cleaned[:6]
+    return cleaned[:MAX_PLANNED_SEARCHES]
 
 
 def _default_expansions(query: str) -> list[str]:

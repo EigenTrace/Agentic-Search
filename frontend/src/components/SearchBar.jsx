@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { MAX_QUERY_CHARS } from '../api.js';
 
 const EXAMPLES = [
   'AI startups in healthcare',
@@ -22,6 +23,7 @@ export default function SearchBar({ onSubmit, disabled, compact }) {
           type="text"
           value={value}
           onChange={(e) => setValue(e.target.value)}
+          maxLength={MAX_QUERY_CHARS}
           placeholder="Ask a topic query..."
           disabled={disabled}
           className="flex-1 bg-bg-panel border border-white/10 rounded-md px-4 py-2 text-sm font-sans focus:outline-none focus:border-accent/60 disabled:opacity-50"
@@ -44,6 +46,7 @@ export default function SearchBar({ onSubmit, disabled, compact }) {
           type="text"
           value={value}
           onChange={(e) => setValue(e.target.value)}
+          maxLength={MAX_QUERY_CHARS}
           placeholder="What do you want to discover?"
           disabled={disabled}
           autoFocus

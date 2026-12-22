@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { MAX_COLUMN_CHARS, MAX_COLUMNS, MAX_DESCRIPTION_CHARS } from '../api.js';
 
 export default function SchemaEditor({ schema, onClose, onApply }) {
   const [columns, setColumns] = useState(schema?.columns || []);
@@ -10,6 +11,8 @@ export default function SchemaEditor({ schema, onClose, onApply }) {
     setDescriptions(schema?.column_descriptions || {});
   }, [schema]);
 
+  const full = columns.length >= MAX_COLUMNS;
+
   const removeCol = (c) => {
     if (c === 'name') return; // name is required
     setColumns(columns.filter((x) => x !== c));
@@ -17,7 +20,7 @@ export default function SchemaEditor({ schema, onClose, onApply }) {
 
   const addCol = () => {
     const v = newCol.trim();
-    if (!v || columns.includes(v)) return;
+    if (!v || columns.includes(v) || full) return;
     setColumns([...columns, v]);
     setDescriptions({ ...descriptions, [v]: '' });
     setNewCol('');
@@ -47,6 +50,7 @@ export default function SchemaEditor({ schema, onClose, onApply }) {
                 <input
                   value={descriptions[c] || ''}
                   onChange={(e) => setDescriptions({ ...descriptions, [c]: e.target.value })}
+                  maxLength={MAX_DESCRIPTION_CHARS}
                   placeholder="description (optional)"
                   className="flex-1 bg-bg border border-white/5 rounded px-2 py-1 text-xs text-white/70"
                 />
@@ -67,12 +71,14 @@ export default function SchemaEditor({ schema, onClose, onApply }) {
                 value={newCol}
                 onChange={(e) => setNewCol(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && addCol()}
-                placeholder="new column name"
+                maxLength={MAX_COLUMN_CHARS}
+                disabled={full}
+                placeholder={full ? `limit of ${MAX_COLUMNS} columns reached` : 'new column name'}
                 className="flex-1 bg-bg-subtle border border-white/10 rounded px-3 py-2 text-sm font-mono"
               />
               <button
                 onClick={addCol}
-                disabled={!newCol.trim()}
+                disabled={full || !newCol.trim()}
                 className="bg-accent/80 hover:bg-accent text-white px-3 py-2 rounded text-sm disabled:opacity-40"
               >
                 Add
