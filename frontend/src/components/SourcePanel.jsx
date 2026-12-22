@@ -60,10 +60,14 @@ export default function SourcePanel({ selection, onClose }) {
                 {s.page_title || s.url}
               </a>
               <div className="text-xs text-white/30 mt-1 break-all font-mono">{s.url}</div>
-              {s.quote_snippet && (
+              {s.quote_snippet ? (
                 <blockquote className="mt-2 text-sm text-white/70 border-l-2 border-accent/40 pl-3">
                   <mark className="hl">{s.quote_snippet}</mark>
                 </blockquote>
+              ) : (
+                <p className="mt-2 text-sm text-white/40">
+                  No supporting quote was found on this page.
+                </p>
               )}
               <div className="text-[10px] text-white/30 mt-2 font-mono">
                 scraped {s.scraped_at}

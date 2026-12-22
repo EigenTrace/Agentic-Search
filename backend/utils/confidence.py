@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import urlsplit
 
 from models.schema import Confidence, SourceReference
 
@@ -25,11 +26,11 @@ def score_cell(
         return Confidence.UNVERIFIED
     val = value.strip()
 
-    if is_gap_fill and len(sources) <= 1:
+    # A source without a quote was not found to say this, so it does not count.
+    sites = {site_of(s.url) for s in sources if s.quote_snippet}
+    multi_source = len(sites) >= 2
+    if not sites or (is_gap_fill and not multi_source):
         return Confidence.UNVERIFIED
-
-    distinct_domains = {_domain(s.url) for s in sources if s.url}
-    multi_source = len(distinct_domains) >= 2
 
     if multi_source and not conflicts:
         return Confidence.HIGH
@@ -73,9 +74,15 @@ def _is_specific(value: str) -> bool:
     return False
 
 
-def _domain(url: str) -> str:
+# "example.co.uk" is one website, so these do not count as a website's own name.
+_SECOND_LEVEL = {"ac", "co", "com", "edu", "gov", "net", "org"}
+
+
+def site_of(url: str) -> str:
+    """The website a page belongs to. www.example.com and blog.example.com are one site."""
     try:
-        from urllib.parse import urlparse
-        return urlparse(url).netloc.lower()
-    except Exception:  # noqa: BLE001
+        labels = (urlsplit(url).hostname or url).split(".")
+    except ValueError:
         return url
+    parts = 3 if len(labels[-1]) == 2 and labels[-2:-1] and labels[-2] in _SECOND_LEVEL else 2
+    return ".".join(labels[-parts:])

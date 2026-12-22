@@ -173,7 +173,7 @@ function Legend() {
       <span><span className="confidence-dot high" />2+ sources</span>
       <span><span className="confidence-dot medium" />1 specific source</span>
       <span><span className="confidence-dot low" />1 vague source</span>
-      <span><span className="confidence-dot unverified" />Gap-filled</span>
+      <span><span className="confidence-dot unverified" />Unverified</span>
     </>
   );
 }

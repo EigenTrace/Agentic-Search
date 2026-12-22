@@ -5,18 +5,21 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
+from agent.extractor import merge_column
 from config import EXTRACTOR_MODEL, MAX_GAP_SEARCHES
 from models.schema import (
-    CellValue,
     Confidence,
     EntityRow,
     InferredSchema,
-    SourceReference,
+    RawExtraction,
+    ScrapedPage,
 )
 from prompts.templates import GAP_FILL_PROMPT
 from utils.cache import CacheDB
 from utils.chunker import chunk_text
-from utils.confidence import overall_confidence, score_cell
+from utils.confidence import overall_confidence
+from utils.dedup import list_words, mentions
+from utils.evidence import quote_found
 from utils.llm import CostTracker, call_llm, parse_json_loose
 
 logger = logging.getLogger(__name__)
@@ -43,6 +46,7 @@ async def fill_gaps(
     from agent.scraper import scrape_urls
     from agent.searcher import search_brave
 
+    generic = list_words(schema.entity_type)
     completed = 0
     for entity_idx, column in gaps:
         entity = entities[entity_idx]
@@ -66,54 +70,20 @@ async def fill_gaps(
         if not pages:
             continue
 
-        # Look at top 2 pages worth of chunks
-        chunks = []
-        for p in pages[:2]:
-            chunks.extend(chunk_text(p)[:4])  # cap to limit cost
-        if not chunks:
-            continue
+        # A page that never mentions this entity is about something else.
+        relevant = [
+            p for p in pages
+            if mentions(f"{p.title} {p.content}", entity.entity_name, generic)
+        ]
+        # Each page gives one answer: a page that says something twice is still one source.
+        answers: list[RawExtraction] = []
+        for page in relevant[:2]:
+            answer = await _ask_page(page, entity.entity_name, column, col_desc, cost)
+            if answer is not None:
+                answers.append(answer)
 
-        sources_found: list[SourceReference] = []
-        best_value = ""
-        for chunk in chunks:
-            prompt = GAP_FILL_PROMPT.format(
-                entity_name=entity.entity_name,
-                column_name=column,
-                column_description=col_desc,
-                url=chunk.source_url,
-                chunk_text=chunk.text[:5000],
-            )
-            try:
-                raw = await call_llm(prompt, cost=cost, max_tokens=400, model=EXTRACTOR_MODEL)
-                parsed = parse_json_loose(raw)
-                if not isinstance(parsed, dict):
-                    continue
-                value = str(parsed.get("value") or "").strip()
-                evidence = str(parsed.get("evidence") or "").strip()[:150]
-                if not value:
-                    continue
-                if not best_value:
-                    best_value = value
-                sources_found.append(
-                    SourceReference(
-                        url=chunk.source_url,
-                        page_title=chunk.page_title,
-                        quote_snippet=evidence,
-                        scraped_at=chunk.scraped_at,
-                    )
-                )
-                if len(sources_found) >= 2:
-                    break
-            except Exception as e:  # noqa: BLE001
-                logger.info("gap-fill LLM failed %s: %s", chunk.source_url, e)
-                continue
-
-        if best_value and sources_found:
-            cell = CellValue(
-                value=best_value,
-                confidence=score_cell(best_value, sources_found, None, is_gap_fill=True),
-                sources=sources_found,
-            )
+        cell = merge_column(column, answers, is_gap_fill=True)
+        if cell is not None:
             entity.cells[column] = cell
             entity.overall_confidence = overall_confidence(
                 [c.confidence for c in entity.cells.values()]
@@ -123,6 +93,41 @@ async def fill_gaps(
             await progress_cb(completed, len(gaps), entity.entity_name, column)
 
     return entities
+
+
+async def _ask_page(
+    page: ScrapedPage, entity_name: str, column: str, col_desc: str, cost: CostTracker
+) -> RawExtraction | None:
+    """Ask the AI model for one value, and return the first answer this page gives."""
+    for chunk in chunk_text(page)[:4]:  # cap to limit cost
+        prompt = GAP_FILL_PROMPT.format(
+            entity_name=entity_name,
+            column_name=column,
+            column_description=col_desc,
+            url=chunk.source_url,
+            chunk_text=chunk.text[:5000],
+        )
+        try:
+            raw = await call_llm(prompt, cost=cost, max_tokens=400, model=EXTRACTOR_MODEL)
+            parsed = parse_json_loose(raw)
+        except Exception as e:  # noqa: BLE001
+            logger.info("gap-fill LLM failed %s: %s", chunk.source_url, e)
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        value = str(parsed.get("value") or "").strip()
+        quote = str(parsed.get("evidence") or "").strip()
+        if value:
+            return RawExtraction(
+                entity_name=entity_name,
+                attributes={column: value},
+                evidence={column: quote[:150]} if quote_found(quote, chunk.text) else {},
+                source_url=chunk.source_url,
+                page_title=chunk.page_title,
+                chunk_index=chunk.chunk_index,
+                scraped_at=chunk.scraped_at,
+            )
+    return None
 
 
 def _rank_gaps(

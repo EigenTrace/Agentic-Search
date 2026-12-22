@@ -83,7 +83,7 @@ async def run_pipeline(
         logger.info("Pass 1 produced %d raw extractions", len(raw))
 
         yield _sse("status", {"stage": "resolving", "message": "Resolving entities across sources...", "progress": 0.75})
-        entities = merge_extractions(raw, plan.schema)
+        entities = merge_extractions(raw, plan.schema, query)
         yield _sse("partial", {"entities": [e.model_dump() for e in entities]})
 
         yield _sse("status", {
@@ -136,7 +136,7 @@ async def run_pipeline_sync(
     if len(chunks) > MAX_CHUNKS_PER_RUN:
         chunks = chunks[:MAX_CHUNKS_PER_RUN]
     raw = await extract_from_chunks(chunks, plan.schema, cost)
-    entities = merge_extractions(raw, plan.schema)
+    entities = merge_extractions(raw, plan.schema, query)
     entities = await fill_gaps(entities, plan.schema, cost, cache)
     followups = await _generate_followups(query, plan.schema, entities, cost)
     elapsed = time.perf_counter() - started
@@ -176,7 +176,7 @@ async def refine_with_schema(
     if len(chunks) > MAX_CHUNKS_PER_RUN:
         chunks = chunks[:MAX_CHUNKS_PER_RUN]
     raw = await extract_from_chunks(chunks, schema, cost)
-    entities = merge_extractions(raw, schema)
+    entities = merge_extractions(raw, schema, query)
     entities = await fill_gaps(entities, schema, cost, cache)
     followups = await _generate_followups(query, schema, entities, cost)
     elapsed = time.perf_counter() - started

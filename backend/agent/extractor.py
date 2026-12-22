@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import defaultdict
-from typing import Iterable
 
 from config import EXTRACT_CHUNK_CHAR_LIMIT, EXTRACT_CONCURRENCY, EXTRACTOR_MODEL
 from models.schema import (
@@ -17,8 +15,9 @@ from models.schema import (
     TextChunk,
 )
 from prompts.templates import EXTRACTION_PROMPT
-from utils.confidence import overall_confidence, score_cell
-from utils.dedup import best_canonical, normalize_name, same_entity
+from utils.confidence import overall_confidence, score_cell, site_of
+from utils.dedup import best_canonical, group_names, list_words, mentions, normalize_name
+from utils.evidence import agree, quote_found
 from utils.llm import CostTracker, LimitReached, call_llm, parse_json_loose
 
 logger = logging.getLogger(__name__)
@@ -107,8 +106,11 @@ def _coerce_extractions(
             if not isinstance(k, str):
                 continue
             col = valid_cols.get(k.lower())
-            if col and v:
+            # Models sometimes return a comment of their own instead of a quote.
+            if col and v and quote_found(str(v), chunk.text):
                 evidence[col] = str(v).strip()[:150]
+        if "name" in attrs and "name" not in evidence and mentions(chunk.text, name):
+            evidence["name"] = name
         if not attrs:
             continue
         out.append(
@@ -131,29 +133,26 @@ def _coerce_extractions(
 def merge_extractions(
     raw: list[RawExtraction],
     schema: InferredSchema,
+    query: str = "",
 ) -> list[EntityRow]:
     """Cluster raw extractions by entity name and merge column values."""
     if not raw:
         return []
 
-    clusters: list[list[RawExtraction]] = []
+    group = group_names(
+        [e.entity_name for e in raw], generic=list_words(query, schema.entity_type)
+    )
+    clusters: dict[str, list[RawExtraction]] = {}
     for ext in raw:
-        placed = False
-        for cluster in clusters:
-            if same_entity(ext.entity_name, cluster[0].entity_name):
-                cluster.append(ext)
-                placed = True
-                break
-        if not placed:
-            clusters.append([ext])
+        clusters.setdefault(group[ext.entity_name], []).append(ext)
 
     entities: list[EntityRow] = []
-    for cluster in clusters:
+    for cluster in clusters.values():
         # Skip clusters that look like noise (single-mention vague names)
         canonical = best_canonical([e.entity_name for e in cluster])
         cells: dict[str, CellValue] = {}
         for col in schema.columns:
-            cell = _merge_column(col, cluster)
+            cell = merge_column(col, cluster)
             if cell is not None:
                 cells[col] = cell
 
@@ -186,53 +185,40 @@ def merge_extractions(
     return entities
 
 
-def _merge_column(column: str, cluster: list[RawExtraction]) -> CellValue | None:
-    # Collect (value, source) pairs.
-    contributions: list[tuple[str, RawExtraction]] = []
-    for ext in cluster:
-        v = ext.attributes.get(column, "").strip()
-        if v:
-            contributions.append((v, ext))
-    if not contributions:
+def merge_column(
+    column: str, cluster: list[RawExtraction], *, is_gap_fill: bool = False
+) -> CellValue | None:
+    """Merge what several pages say about one column, and rate how well it is supported."""
+    # Put values that agree into one group. Extractions with a real quote go first.
+    groups: list[list[RawExtraction]] = []
+    for ext in sorted(cluster, key=lambda e: not e.evidence.get(column)):
+        value = _value(ext, column)
+        if not value:
+            continue
+        for group in groups:
+            if agree(value, _best_value(group, column)):
+                group.append(ext)
+                break
+        else:
+            groups.append([ext])
+    if not groups:
         return None
 
-    # Bucket by normalized value.
-    buckets: dict[str, list[tuple[str, RawExtraction]]] = defaultdict(list)
-    for value, ext in contributions:
-        key = _norm_value(value)
-        # Merge values where one is a substring of another
-        absorbed = False
-        for existing_key in list(buckets.keys()):
-            if key == existing_key:
-                buckets[existing_key].append((value, ext))
-                absorbed = True
-                break
-            if key in existing_key or existing_key in key:
-                # Prefer the longer key
-                if len(key) > len(existing_key):
-                    buckets[key] = buckets.pop(existing_key)
-                    buckets[key].append((value, ext))
-                else:
-                    buckets[existing_key].append((value, ext))
-                absorbed = True
-                break
-        if not absorbed:
-            buckets[key].append((value, ext))
-
-    # Pick the bucket with most distinct sources; ties → most specific value (longest).
-    def bucket_score(b: list[tuple[str, RawExtraction]]) -> tuple[int, int]:
-        distinct_domains = {_domain(e.source_url) for _, e in b}
-        longest = max(len(v) for v, _ in b)
-        return (len(distinct_domains), longest)
-
-    sorted_buckets = sorted(buckets.values(), key=bucket_score, reverse=True)
-    winner = sorted_buckets[0]
-    # Choose the most specific value within the winning bucket
-    best_value = max(winner, key=lambda x: len(x[0]))[0]
+    # Pick the group that most websites support; ties go to the most specific value.
+    groups.sort(
+        key=lambda g: (
+            len({site_of(e.source_url) for e in g if e.evidence.get(column)}),
+            len(_best_value(g, column)),
+        ),
+        reverse=True,
+    )
+    winner, others = groups[0], groups[1:]
+    best_value = _best_value(winner, column)
+    conflicts = [_best_value(g, column) for g in others][:5]
 
     sources: list[SourceReference] = []
     seen_urls: set[str] = set()
-    for _, ext in winner:
+    for ext in winner:
         if ext.source_url in seen_urls:
             continue
         seen_urls.add(ext.source_url)
@@ -245,21 +231,24 @@ def _merge_column(column: str, cluster: list[RawExtraction]) -> CellValue | None
             )
         )
 
-    conflicts: list[str] = []
-    if len(sorted_buckets) > 1:
-        for b in sorted_buckets[1:]:
-            alt = max(b, key=lambda x: len(x[0]))[0]
-            if alt and _norm_value(alt) != _norm_value(best_value):
-                conflicts.append(alt)
-        conflicts = conflicts[:5]
-
-    conf = score_cell(best_value, sources, conflicts or None)
     return CellValue(
         value=best_value,
-        confidence=conf,
+        confidence=score_cell(
+            best_value, sources, conflicts or None, is_gap_fill=is_gap_fill
+        ),
         sources=sources,
         conflicts=conflicts or None,
     )
+
+
+def _value(ext: RawExtraction, column: str) -> str:
+    return ext.attributes.get(column, "").strip()
+
+
+def _best_value(group: list[RawExtraction], column: str) -> str:
+    """The most detailed value that has a quote, or the most detailed one if none has."""
+    quoted = [e for e in group if e.evidence.get(column)]
+    return max((_value(e, column) for e in quoted or group), key=len)
 
 
 def _collect_unique_sources(cluster: list[RawExtraction]) -> list[SourceReference]:
@@ -278,18 +267,6 @@ def _collect_unique_sources(cluster: list[RawExtraction]) -> list[SourceReferenc
             )
         )
     return out
-
-
-def _norm_value(v: str) -> str:
-    return " ".join(v.lower().split())
-
-
-def _domain(url: str) -> str:
-    try:
-        from urllib.parse import urlparse
-        return urlparse(url).netloc.lower()
-    except Exception:  # noqa: BLE001
-        return url
 
 
 def _confidence_rank(c: Confidence) -> int:
